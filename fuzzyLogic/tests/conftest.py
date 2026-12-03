@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-# fuzzyLozic/ 를 sys.path에 추가 → 루트에서 pytest 실행 가능
+# fuzzyLogic/ 를 sys.path에 추가 → 루트에서 pytest 실행 가능
 _FUZZY_DIR = Path(__file__).resolve().parent.parent
 if str(_FUZZY_DIR) not in sys.path:
     sys.path.insert(0, str(_FUZZY_DIR))

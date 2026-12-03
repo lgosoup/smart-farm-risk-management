@@ -186,7 +186,7 @@ def test_vision_reward_root_points_at_project_root():
     from improvement import reward
 
     assert (reward._ROOT_DIR / "smartfarm").is_dir()
-    assert (reward._ROOT_DIR / "fuzzyLozic").is_dir()
+    assert (reward._ROOT_DIR / "fuzzyLogic").is_dir()
 
 
 def test_llm_gate_falls_back_without_gpu_or_transformers(monkeypatch):

@@ -277,7 +277,7 @@ def generate_crop_profile(
     crop_name:
         Crop name in Korean or English.
     activate:
-        If True, write crop_config.json to fuzzyLozic/ after saving.
+        If True, write crop_config.json to fuzzyLogic/ after saving.
     api_key:
         Nongsaro API key (or None to use env var / skip).
 

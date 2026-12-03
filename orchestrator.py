@@ -31,13 +31,13 @@ from typing import Optional
 
 # ── sys.path 설정 ────────────────────────────────────────────────────────────
 ROOT_DIR  = Path(__file__).resolve().parent
-FUZZY_DIR = ROOT_DIR / "fuzzyLozic"
+FUZZY_DIR = ROOT_DIR / "fuzzyLogic"
 
 for _p in [str(FUZZY_DIR), str(ROOT_DIR)]:
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-# ── fuzzyLozic 내부 임포트 (sys.path 설정 후) ────────────────────────────────
+# ── fuzzyLogic 내부 임포트 (sys.path 설정 후) ────────────────────────────────
 from main import run_assessment                          # noqa: E402
 from control import (                                   # noqa: E402
     build_monitor_only_output,

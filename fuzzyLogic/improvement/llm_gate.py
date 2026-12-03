@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
-# 프로젝트 루트(llm/ 패키지가 있는 폴더). fuzzyLozic/ 에서 실행해도 llm을 찾을 수 있게 한다.
+# 프로젝트 루트(llm/ 패키지가 있는 폴더). fuzzyLogic/ 에서 실행해도 llm을 찾을 수 있게 한다.
 _ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 
 

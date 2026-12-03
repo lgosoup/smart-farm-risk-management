@@ -2,7 +2,7 @@
 
 Modules
 -------
-fuzzy       crop-specific fuzzy evaluation (wraps fuzzyLozic)
+fuzzy       crop-specific fuzzy evaluation (wraps fuzzyLogic)
 facility    function-based device profiles, candidate generation, command building
 model       learned environment dynamics (recursive least squares)
 grid        hourly grid carbon intensity and electricity price

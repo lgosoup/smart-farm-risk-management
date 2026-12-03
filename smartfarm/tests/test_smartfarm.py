@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-FUZZY_DIR = REPO_ROOT / "fuzzyLozic"
+FUZZY_DIR = REPO_ROOT / "fuzzyLogic"
 PROFILES_DIR = REPO_ROOT / "smartfarm" / "crop_profile" / "profiles"
 CROPS = ["basil", "lettuce", "strawberry", "tomato", "wasabi"]
 
@@ -54,7 +54,7 @@ def _fuzzy_shapes(var_key: str):
 
 
 # ---------------------------------------------------------------------------
-# Crop profiles  <->  fuzzyLozic/config.py
+# Crop profiles  <->  fuzzyLogic/config.py
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("crop", CROPS)

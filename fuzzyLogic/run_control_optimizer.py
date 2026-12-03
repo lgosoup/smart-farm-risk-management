@@ -2,7 +2,7 @@ from __future__ import annotations
 
 """
 Run:
-  cd fuzzyLozic
+  cd fuzzyLogic
   python run_control_optimizer.py --input inputs.json --ec-mode water
 """
 

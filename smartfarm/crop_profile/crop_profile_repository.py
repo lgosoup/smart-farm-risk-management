@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 
-# fuzzyLozic integration config: the same file that fuzzyLozic/config.py load_config()
+# fuzzyLogic integration config: the same file that fuzzyLogic/config.py load_config()
 # and FuzzyConfigManager use (<repo>/data/crop_config.json).
 # (Previously a hard-coded E: drive path from another PC -> crash / wrong file.)
 _FUZZY_CONFIG_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "crop_config.json"
@@ -97,7 +97,7 @@ class CropProfileRepository:
 
         Writes ``current_crop.json`` to the parent of ``profiles_dir`` (i.e.
         ``smartfarm/crop_profile/current_crop.json``) and also writes the
-        fuzzyLozic integration config.
+        fuzzyLogic integration config.
 
         Returns ``True`` if successful, ``False`` if the profile is not found.
         """
@@ -109,7 +109,7 @@ class CropProfileRepository:
         current_path = self._dir.parent / "current_crop.json"
         self._write_json(current_path, {"active_crop": profile.get("crop"), "profile": profile})
 
-        # Write fuzzyLozic integration config
+        # Write fuzzyLogic integration config
         self._write_fuzzy_config(profile)
         return True
 
@@ -122,7 +122,7 @@ class CropProfileRepository:
         return data.get("profile")
 
     # ------------------------------------------------------------------ #
-    # FuzzyLozic integration                                               #
+    # FuzzyLogic integration                                               #
     # ------------------------------------------------------------------ #
 
     def _to_fuzzy_overrides(self, profile: dict) -> dict:

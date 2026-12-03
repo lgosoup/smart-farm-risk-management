@@ -1,4 +1,4 @@
-"""Crop-specific fuzzy evaluation built on fuzzyLozic.
+"""Crop-specific fuzzy evaluation built on fuzzyLogic.
 
 The crop profile is applied in memory (no read/write of data/crop_config.json),
 so simulations never touch the live system state.
@@ -14,11 +14,11 @@ from pathlib import Path
 from typing import Dict, Mapping, Optional, Tuple
 
 _ROOT = Path(__file__).resolve().parent.parent
-_FUZZY_DIR = _ROOT / "fuzzyLozic"
+_FUZZY_DIR = _ROOT / "fuzzyLogic"
 if str(_FUZZY_DIR) not in sys.path:
     sys.path.insert(0, str(_FUZZY_DIR))
 
-import config as _fz_config  # noqa: E402  (fuzzyLozic/config.py)
+import config as _fz_config  # noqa: E402  (fuzzyLogic/config.py)
 from fuzzify import fuzzify_inputs  # noqa: E402
 from inference import infer  # noqa: E402
 

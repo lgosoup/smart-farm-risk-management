@@ -10,7 +10,7 @@ import streamlit as st
 import matplotlib as mpl
 from matplotlib import font_manager
 
-BASE_DIR = Path(__file__).resolve().parent / "fuzzyLozic"
+BASE_DIR = Path(__file__).resolve().parent / "fuzzyLogic"
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
@@ -242,7 +242,7 @@ def _score_membership_table(score_membership: Dict[str, float]) -> Dict[str, flo
 
 
 def _display_label(label: str) -> str:
-    # 키는 fuzzyLozic/config.py(+crop_config 오버라이드)의 실제 라벨 문자열이어야 한다.
+    # 키는 fuzzyLogic/config.py(+crop_config 오버라이드)의 실제 라벨 문자열이어야 한다.
     # (이전 버전은 키가 인코딩 깨진 문자열이라 어떤 라벨과도 일치하지 않았음)
     label_map = {
         # risk/output labels

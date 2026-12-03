@@ -147,7 +147,7 @@ def run_improvement_cycle(
 
 
 if __name__ == "__main__":
-    # Run inside fuzzyLozic directory:
+    # Run inside fuzzyLogic directory:
     #   python -m improvement.run_cycle
     result = run_improvement_cycle()
     print(json.dumps(result, ensure_ascii=False, indent=2))

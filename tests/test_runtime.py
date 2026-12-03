@@ -27,7 +27,7 @@ _COPY_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", "
 
 def _copy_repo(dst: Path) -> Path:
     """Copy just what the entry points need into dst (no history files)."""
-    for name in ("fuzzyLozic", "llm", "data"):
+    for name in ("fuzzyLogic", "llm", "data"):
         shutil.copytree(ROOT / name, dst / name, ignore=_COPY_IGNORE)
     for name in ("app.py", "streamlit_app.py", "orchestrator.py"):
         shutil.copy2(ROOT / name, dst / name)
@@ -280,7 +280,7 @@ def test_orchestrator_sensor_failure_skips_cycle(orch):
 # ════════════════════════════════════════════════════════════════════════════
 
 def test_app_runs_fuzzy_main_from_other_cwd_with_utf8_env(tmp_path, monkeypatch):
-    """subprocess call to fuzzyLozic/main.py (on a repo copy) must decode Korean output.
+    """subprocess call to fuzzyLogic/main.py (on a repo copy) must decode Korean output.
 
     The copy lives under a path with Korean characters so main.py prints non-ASCII.
     """

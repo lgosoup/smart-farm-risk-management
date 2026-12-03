@@ -2,7 +2,7 @@
 FuzzyConfigManager: Loads a Crop Profile and injects settings into the fuzzy logic system.
 
 Integration architecture:
-  CropProfile -> FuzzyConfigManager -> crop_config.json -> fuzzyLozic/config.py load_config()
+  CropProfile -> FuzzyConfigManager -> crop_config.json -> fuzzyLogic/config.py load_config()
                                     |
                                     FuzzyEngine (membership functions)
                                     RuleEngine (rule weights)
@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 
-FUZZY_LOGIC_DIR = Path(__file__).parent.parent.parent / "fuzzyLozic"
+FUZZY_LOGIC_DIR = Path(__file__).parent.parent.parent / "fuzzyLogic"
 _DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 CROP_CONFIG_PATH = _DATA_DIR / "crop_config.json"
 PROFILES_DIR = Path(__file__).parent.parent / "crop_profile" / "profiles"
@@ -84,11 +84,11 @@ class FuzzyConfigManager:
 
     def activate(self, crop_name: str) -> bool:
         """
-        Load crop profile and write crop_config.json to fuzzyLozic/.
+        Load crop profile and write crop_config.json to fuzzyLogic/.
         Returns True on success.
 
         This is the main entry point to switch crops.
-        After calling this, load_config() in fuzzyLozic will pick up new settings.
+        After calling this, load_config() in fuzzyLogic will pick up new settings.
         """
         try:
             profile = self.load_profile(crop_name)

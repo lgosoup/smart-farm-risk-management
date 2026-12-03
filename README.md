@@ -60,7 +60,7 @@ The repository contains two device controllers. Both use the same fuzzy risk eng
 
 | Path | Code | Runs | Used by |
 |---|---|---|---|
-| Alert-time device plan | `fuzzyLozic/control/` | only when the risk level is **Warning or higher**; otherwise the system only monitors | `orchestrator.py`, the hourly loop that drives the real Arduino rack |
+| Alert-time device plan | `fuzzyLogic/control/` | only when the risk level is **Warning or higher**; otherwise the system only monitors | `orchestrator.py`, the hourly loop that drives the real Arduino rack |
 | Continuous energy/carbon-aware control | `netzero/` | **every hour**, whether or not there is an alert | the virtual farm (`netzero/experiment.py`) and `netzero_app.py` |
 
 All results below come from the continuous path (`netzero/`). It is evaluated in simulation and is not yet connected to `orchestrator.py`.
@@ -102,13 +102,13 @@ Virtual farm, basil, southern-summer weather, 7 days. Savings are relative to th
 
 | Module | What it does |
 |---|---|
-| Risk assessment (`fuzzyLozic/`) | 28 fuzzy rules (Mamdani inference, centroid defuzzification) over water temperature, pH, EC, flow and turbidity. Risk levels: Stable / Watch / Caution / Warning / Danger / Emergency. Detects spikes, worsening trends and slow recovery; flags suspicious sensor values; escalates to Emergency after three consecutive Danger results. Every result records which rules fired. |
-| Device planning (`netzero/`, `fuzzyLozic/control/`) | Compares combinations of chiller, circulation pump, air pump, vent fan, nutrient pump and fresh-water valve with a 3-hour lookahead. Converts the chosen plan into Arduino pin commands, with a safe chiller sequence (pump and fan on first, off last). |
+| Risk assessment (`fuzzyLogic/`) | 28 fuzzy rules (Mamdani inference, centroid defuzzification) over water temperature, pH, EC, flow and turbidity. Risk levels: Stable / Watch / Caution / Warning / Danger / Emergency. Detects spikes, worsening trends and slow recovery; flags suspicious sensor values; escalates to Emergency after three consecutive Danger results. Every result records which rules fired. |
+| Device planning (`netzero/`, `fuzzyLogic/control/`) | Compares combinations of chiller, circulation pump, air pump, vent fan, nutrient pump and fresh-water valve with a 3-hour lookahead. Converts the chosen plan into Arduino pin commands, with a safe chiller sequence (pump and fan on first, off last). |
 | Facility profiles (`netzero/profiles/facilities/`) | Device lists by role, power and effect. Included: small Arduino rack, mid-size greenhouse with two chillers, poorly insulated greenhouse. |
 | Learned dynamics (`netzero/model.py`) | RLS model of heat loss, per-device cooling effect and nutrient change. Re-adapts when a device degrades or is removed. |
 | Grid profile (`netzero/profiles/grid/`) | Hourly CO₂ intensity (kg/kWh) and time-of-use price. Replace one file to use real grid data from any country. |
 | Virtual farm & experiments (`netzero/simulator.py`, `netzero/experiment.py`) | Simulated farm whose true parameters are hidden from the controller. Scenarios: heatwave, device degradation, device removal, crop change. |
-| Self-tuning rules (`fuzzyLozic/improvement/`) | Once a day a UCB1 bandit tries one small, bounded change to the risk rules and scores it by leaf health and alert counts. |
+| Self-tuning rules (`fuzzyLogic/improvement/`) | Once a day a UCB1 bandit tries one small, bounded change to the risk rules and scores it by leaf health and alert counts. |
 | Leaf health (`smartfarm/vision/`) | Green index (ExG) and saturation from camera images, compared with the previous day. |
 | Plain-language explanations (`llm/`) | A local LLM (Qwen3-4B, 4-bit) explains the decision and its reasons. It only explains; it never changes the risk level. Falls back to a simple summary without a GPU. |
 | Crop profiles (`smartfarm/`, `research/`) | Extracts optimal ranges (e.g. "water temperature 20–25 °C") from Korean agricultural documents (Nongsaro) and papers (Semantic Scholar). Included: basil, lettuce, strawberry, tomato, wasabi. |
@@ -138,7 +138,7 @@ Virtual farm, basil, southern-summer weather, 7 days. Savings are relative to th
 ├── app.py                   # one-shot risk assessment + LLM explanation
 ├── streamlit_app.py         # risk dashboard
 ├── netzero_app.py           # controller comparison dashboard
-├── fuzzyLozic/              # fuzzy risk assessment
+├── fuzzyLogic/              # fuzzy risk assessment
 │   ├── rules.py             # fuzzy rules
 │   ├── control/             # device plan used when an alert is raised
 │   ├── improvement/         # daily rule tuning
@@ -155,7 +155,8 @@ Virtual farm, basil, southern-summer weather, 7 days. Savings are relative to th
 ├── smartfarm/               # crop profiles, leaf image analysis
 ├── research/                # paper search
 ├── tests/                   # automation and dashboard tests
-└── data/                    # sensor input, current crop, run logs
+├── data/                    # sensor input, current crop, run logs
+└── docs/                    # project notes (Korean)
 ```
 
 ## Getting started
@@ -227,7 +228,7 @@ python -m smartfarm.generate_crop_profile --crop 바질 --activate
 
 ### Test
 ```bash
-python -m pytest -q fuzzyLozic/tests smartfarm/tests tests netzero/tests
+python -m pytest -q fuzzyLogic/tests smartfarm/tests tests netzero/tests
 ```
 
 ## Data files
@@ -238,6 +239,14 @@ python -m pytest -q fuzzyLozic/tests smartfarm/tests tests netzero/tests
 | `data/crop_config.json` | Current crop and its optimal ranges |
 
 Running the system creates risk results (`outputs.json`), device plans (`device_control_outputs.json`), tuning state (`improvement_state.json`) and logs (`history_*.jsonl`, `alerts.jsonl`) in `data/`. These change on every run and are not tracked in git.
+
+## Project notes (Korean)
+
+| File | Content |
+|---|---|
+| [`docs/전체_방향.md`](docs/전체_방향.md) | Overall direction: goals, background, current system and the long-term roadmap |
+| [`docs/해커톤_계획.md`](docs/해커톤_계획.md) | Hackathon plan: target metrics, problem setting and scope |
+| [`docs/해커톤_작업내역.md`](docs/해커톤_작업내역.md) | Hackathon work log: what was implemented, experiment results and bug fixes |
 
 ## Glossary
 

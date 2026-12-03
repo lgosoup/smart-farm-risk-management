@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 
 _ROOT = Path(__file__).resolve().parent
-BASE_DIR = _ROOT / "fuzzyLozic"
+BASE_DIR = _ROOT / "fuzzyLogic"
 DATA_DIR = _ROOT / "data"
 HISTORY_PACKETS_PATH = DATA_DIR / "history_packets.jsonl"
 
@@ -32,7 +32,7 @@ def _read_jsonl_tail(path: Path, n: int) -> list[dict]:
 def run_fuzzy_main():
     script_path = BASE_DIR / "main.py"
     if not script_path.exists():
-        raise FileNotFoundError(f"fuzzyLozic/main.py를 찾을 수 없습니다: {script_path}")
+        raise FileNotFoundError(f"fuzzyLogic/main.py를 찾을 수 없습니다: {script_path}")
 
     # 자식 프로세스 출력 인코딩을 UTF-8로 고정한다. (Windows 기본 cp949와 부모의
     # PYTHONIOENCODING 설정이 어긋나면 한글 경로/메시지 디코딩에서 UnicodeDecodeError 발생)
@@ -48,7 +48,7 @@ def run_fuzzy_main():
     )
 
     if result.returncode != 0:
-        print("[ERROR] fuzzyLozic/main.py 실행 실패")
+        print("[ERROR] fuzzyLogic/main.py 실행 실패")
         print(result.stderr)
         raise RuntimeError("퍼지 로직 실행 중 오류 발생")
 
