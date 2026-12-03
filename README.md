@@ -2,18 +2,38 @@
 
 Smart farms protect crops from an unstable climate, but they pay for it with electricity: chillers, pumps, fans and nutrient dosing run around the clock, and most of that power still comes from fossil fuels. This project keeps hydroponic crops in their safe range **while using as little energy and carbon as possible**. It learns how each farm actually behaves and schedules its devices for the hours when the grid is cleaner and cheaper.
 
+> This repository started as a smart-farm **risk management** system (fuzzy-logic risk scoring, alerts, plain-language LLM explanations). The net-zero control in `netzero/` was built on top of it, which is why the repository name and the title differ.
+
 **Results at a glance** (7-day simulation, basil, southern summer weather, compared with conventional threshold control):
 
 - **18–42% less electricity**, with a matching **18–43% cut in CO₂ emissions** and **16–43% lower power bills**
 - Crop safe-range time kept at the same level in standard facilities (100%)
 - Works unchanged across a small Arduino rack, a two-chiller greenhouse and a poorly insulated greenhouse: only a device list file changes
 
-## Why this matters for net-zero
+## The problem
 
-- **Energy is the main climate cost of a smart farm.** Controlled-environment agriculture saves land and water, but its electricity demand turns into emissions and operating cost, which limits its environmental and economic benefit.
-- **Conventional control wastes energy.** The common rule "turn the chiller on above X °C" is simple but runs devices longer than needed, and it cannot tell an efficient chiller from an old, weak one.
-- **Grid carbon changes by the hour.** The same kWh emits more CO₂ in the evening peak (fossil-heavy) than at midday (more solar). A controller that ignores time wastes the chance to use cleaner power.
-- **Every farm is different.** Insulation, device age and layout change how much a device actually helps. Hand-tuned controllers must be redesigned for every site, which blocks wide adoption.
+### 1. Net-zero needs agriculture to change too
+Farming both emits greenhouse gases and suffers from climate change. Heatwaves, irregular rain and new pests make open-field yields less stable every year, so more food will be grown in controlled environments.
+
+### 2. Smart farms protect crops, but they run on electricity
+A hydroponic smart farm keeps water temperature, nutrients and oxygen in the crop's safe range whatever the weather is, and it saves land and water. The price is energy: chillers, pumps, fans and nutrient dosing run around the clock, and most of that power still comes from fossil fuels. Electricity becomes the main climate cost and a large operating cost, and it is highest in hot summers, exactly when cooling is needed most.
+
+### 3. Conventional control wastes that energy
+The common rule is "turn the chiller on when the water is above X °C, for a fixed time". It is simple, but:
+- devices often run longer than needed,
+- it cannot tell an efficient chiller from an old, weak one,
+- it ignores *when* the power is used, although the same kWh emits more CO₂ in the fossil-heavy evening peak than at sunny midday.
+
+### 4. Every farm is different
+Insulation, device age and layout change how much each device actually helps. A hand-tuned controller has to be redesigned for every site, which makes better control expensive to roll out.
+
+### 5. What has to be solved
+A controller that
+1. **keeps the crop safe first**,
+2. **learns each facility by itself** instead of being hand-tuned,
+3. among the safe options, **uses the least energy and carbon**, and moves load to cleaner, cheaper hours.
+
+That is what this project builds.
 
 ## How it works
 
@@ -33,6 +53,17 @@ Sensors ─▶ Fuzzy risk assessment ─▶ Alerts & logs
 3. **Learns each farm.** After every action the system compares predicted and actual results and updates its model (recursive least squares). It discovers facts like "this old chiller is weaker than its spec" and shifts load to the efficient device.
 4. **Shifts load to clean, cheap hours.** With hourly carbon intensity and time-of-use prices, it pre-cools the reservoir before a hot, high-carbon evening so that less power is needed when the grid is dirtiest.
 5. **Plug-and-play facilities.** Devices are described by their *role* ("lowers water temperature", "raises flow"), power rating and rough effect. Adding or removing a device means editing one JSON file, not the code.
+
+### Two control paths
+
+The repository contains two device controllers. Both use the same fuzzy risk engine to judge whether the crop is safe.
+
+| Path | Code | Runs | Used by |
+|---|---|---|---|
+| Alert-time device plan | `fuzzyLozic/control/` | only when the risk level is **Warning or higher**; otherwise the system only monitors | `orchestrator.py`, the hourly loop that drives the real Arduino rack |
+| Continuous energy/carbon-aware control | `netzero/` | **every hour**, whether or not there is an alert | the virtual farm (`netzero/experiment.py`) and `netzero_app.py` |
+
+All results below come from the continuous path (`netzero/`). It is evaluated in simulation and is not yet connected to `orchestrator.py`.
 
 ## Results
 
@@ -207,5 +238,19 @@ python -m pytest -q fuzzyLozic/tests smartfarm/tests tests netzero/tests
 | `data/crop_config.json` | Current crop and its optimal ranges |
 
 Running the system creates risk results (`outputs.json`), device plans (`device_control_outputs.json`), tuning state (`improvement_state.json`) and logs (`history_*.jsonl`, `alerts.jsonl`) in `data/`. These change on every run and are not tracked in git.
+
+## Glossary
+
+| Term | Meaning |
+|---|---|
+| Fuzzy logic | Reasoning with degrees ("water is *somewhat* hot") instead of hard yes/no thresholds |
+| Mamdani inference, centroid defuzzification | A standard way to combine fuzzy rules and turn the result back into one number (here, a 0–100 risk score) |
+| EC | Electrical conductivity of the nutrient solution, a measure of nutrient concentration |
+| Safe range | The crop's optimal range for each water variable, taken from the crop profile |
+| RLS (recursive least squares) | An online learning method that updates a linear model a little after every new observation |
+| UCB1 bandit | A simple method for trying options and favoring the ones that worked, while still exploring others |
+| Carbon intensity | CO₂ emitted per kWh of grid electricity (kg/kWh); it changes hour by hour |
+| Time-of-use price | An electricity price that depends on the hour of the day |
+| Pre-cooling | Cooling the water reservoir in advance, during cleaner or cheaper hours, so less cooling is needed later |
 
 > Note: the code comments, dashboards and some output labels are in Korean.
