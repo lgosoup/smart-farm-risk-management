@@ -1,0 +1,174 @@
+"""Root-zone, canopy, sensor-derived chemistry, and crop proxy dynamics."""
+
+from __future__ import annotations
+
+import math
+from typing import Mapping
+
+from .config import EnvironmentConfig, EquipmentConfig, WeatherPoint
+from .state import PhysicalState
+
+
+def saturation_vapor_pressure_kpa(temp_c: float) -> float:
+    return 0.6108 * math.exp(17.27 * temp_c / (temp_c + 237.3))
+
+
+def humidity_ratio_from_rh(temp_c: float, rh_pct: float, pressure_kpa: float) -> float:
+    vapor_pressure = max(0.0, min(1.0, rh_pct / 100.0)) * saturation_vapor_pressure_kpa(temp_c)
+    vapor_pressure = min(vapor_pressure, pressure_kpa * 0.99)
+    return 0.622 * vapor_pressure / (pressure_kpa - vapor_pressure)
+
+
+def relative_humidity_pct(temp_c: float, humidity_ratio: float, pressure_kpa: float) -> float:
+    vapor_pressure = humidity_ratio * pressure_kpa / (0.622 + humidity_ratio)
+    return min(100.0, max(0.0, 100.0 * vapor_pressure / saturation_vapor_pressure_kpa(temp_c)))
+
+
+def vapor_pressure_deficit_kpa(canopy_temp_c: float, air_humidity_ratio: float, pressure_kpa: float) -> float:
+    vapor_pressure = air_humidity_ratio * pressure_kpa / (0.622 + air_humidity_ratio)
+    return max(0.0, saturation_vapor_pressure_kpa(canopy_temp_c) - vapor_pressure)
+
+
+def transpiration_demand_l_per_hour(state: PhysicalState, config: EnvironmentConfig) -> float:
+    crop = config.crop
+    if crop is None or state.lai <= 0:
+        return 0.0
+    vpd = vapor_pressure_deficit_kpa(state.canopy_temperature_c, state.air_humidity_ratio_kg_kg,
+                                     config.air_pressure_kpa)
+    return crop.transpiration_l_per_m2_h_kpa * state.lai * vpd
+
+
+def advance_rootzone_crop(
+    state: PhysicalState,
+    config: EnvironmentConfig,
+    weather: WeatherPoint,
+    equipment_outputs: Mapping[str, float],
+    equipment: Mapping[str, EquipmentConfig],
+    dt_seconds: float,
+    transpiration_l_per_hour: float,
+) -> dict[str, float]:
+    dt_hours = dt_seconds / 3600.0
+    crop = config.crop
+    pressure = config.air_pressure_kpa
+    rh_out = humidity_ratio_from_rh(weather.outdoor_temperature_c, weather.relative_humidity_pct, pressure)
+    vpd = vapor_pressure_deficit_kpa(state.canopy_temperature_c, state.air_humidity_ratio_kg_kg, pressure)
+
+    ventilation = sum(
+        item.effects_per_hour_at_full_output.get("air_exchange_per_hour", 0.0) * equipment_outputs[equipment_id]
+        for equipment_id, item in equipment.items()
+    )
+    moisture_kg_per_hour = sum(
+        item.effects_per_hour_at_full_output.get("moisture_kg_per_hour", 0.0) * equipment_outputs[equipment_id]
+        for equipment_id, item in equipment.items()
+    )
+    vapor_added_kg = (max(0.0, transpiration_l_per_hour) + moisture_kg_per_hour) * dt_hours
+    vapor_removed_kg = ventilation * config.air_dry_mass_kg * (
+        state.air_humidity_ratio_kg_kg - rh_out
+    ) * dt_hours
+    state.air_humidity_ratio_kg_kg = max(
+        0.0,
+        state.air_humidity_ratio_kg_kg
+        + (vapor_added_kg - vapor_removed_kg) / config.air_dry_mass_kg,
+    )
+    saturation_ratio = humidity_ratio_from_rh(state.air_temperature_c, 100.0, pressure)
+    condensate_kg = max(0.0, state.air_humidity_ratio_kg_kg - saturation_ratio) * config.air_dry_mass_kg
+    state.air_humidity_ratio_kg_kg = min(state.air_humidity_ratio_kg_kg, saturation_ratio)
+
+    ppfd_sun = weather.solar_w_m2 * config.solar_par_fraction * config.par_to_ppfd_umol_per_j
+    ppfd_led = sum(
+        item.effects_per_hour_at_full_output.get("led_ppfd_umol_m2_s", 0.0) * equipment_outputs[equipment_id]
+        for equipment_id, item in equipment.items()
+    )
+    ppfd_total = max(0.0, ppfd_sun + ppfd_led)
+    canopy_cover = 1.0 - math.exp(-crop.extinction_coefficient * max(0.0, state.lai)) if crop else 0.0
+    absorbed_par_w = ppfd_total * config.photon_energy_j_per_umol * canopy_cover
+    latent_w = max(0.0, transpiration_l_per_hour) / 3600.0 * config.latent_heat_vaporization_j_kg
+    canopy_net_w = absorbed_par_w * config.canopy_radiative_absorptivity
+    canopy_net_w -= config.canopy_convective_ua_w_k * (state.canopy_temperature_c - state.air_temperature_c)
+    canopy_net_w -= latent_w
+    state.canopy_temperature_c += canopy_net_w * dt_seconds / config.canopy_heat_capacity_j_k
+
+    do_sat = max(0.0, 14.6 - 0.4 * state.water_temperature_c + 0.008 * state.water_temperature_c ** 2)
+    kla_per_hour = sum(
+        config.reservoir.oxygen_transfer_per_hour_by_equipment.get(equipment_id, 0.0)
+        * equipment_outputs[equipment_id]
+        for equipment_id in equipment
+    )
+    oxygen_demand = config.reservoir.oxygen_demand_mg_l_per_hour_per_kg_m2 * state.biomass_kg_m2
+    state.dissolved_oxygen_mg_l = max(
+        0.0,
+        state.dissolved_oxygen_mg_l
+        + (kla_per_hour * (do_sat - state.dissolved_oxygen_mg_l) - oxygen_demand) * dt_hours,
+    )
+
+    # EC is derived only when ion-specific conductivity coefficients are configured.
+    ec_factors = config.reservoir.ion_ec_factor_mS_cm_per_g_l
+    if ec_factors:
+        ec25 = sum(
+            state.ion_mass_g.get(ion, 0.0) / max(state.reservoir_volume_l, 1e-9) * factor
+            for ion, factor in ec_factors.items()
+        )
+        state.ec25_mS_cm = max(0.0, ec25)
+    ec_temp_factor = 1.0 + config.reservoir.ec_temperature_coefficient_per_c * (state.water_temperature_c - 25.0)
+    ec_temp_compensated = max(0.0, state.ec25_mS_cm * ec_temp_factor)
+
+    buffer = config.reservoir.ph_buffer_capacity_meq_l_per_ph
+    if buffer is not None:
+        dose_meq = 0.0
+        for equipment_id, output in equipment_outputs.items():
+            item = equipment[equipment_id]
+            dose_meq += (config.reservoir.alkalinity_dose_meq_per_unit.get(equipment_id, 0.0)
+                         * item.max_level * output * dt_seconds / max(config.decision_interval_minutes * 60.0, 1.0))
+        state.alkalinity_meq_l = max(
+            0.0,
+            state.alkalinity_meq_l + dose_meq / max(state.reservoir_volume_l, 1e-9)
+            - config.reservoir.alkalinity_uptake_meq_l_per_hour * dt_hours,
+        )
+        state.ph = min(14.0, max(0.0, config.reservoir.reference_ph +
+                                  (state.alkalinity_meq_l - config.reservoir.reference_alkalinity_meq_l) / buffer))
+
+    stress_severity: dict[str, float] = {}
+    metrics = {
+        "water_temperature": state.water_temperature_c,
+        "RH": relative_humidity_pct(state.air_temperature_c, state.air_humidity_ratio_kg_kg, pressure),
+        "VPD": vpd,
+        "DO": state.dissolved_oxygen_mg_l,
+        "EC": ec_temp_compensated,
+        "pH": state.ph,
+    }
+    day_index = int(state.time_seconds // 86400)
+    if day_index != state.dli_day_index:
+        state.daily_dli_history.append(state.daily_dli_mol_m2)
+        state.daily_dli_mol_m2 = 0.0
+        state.dli_day_index = day_index
+    state.daily_dli_mol_m2 += ppfd_total * dt_seconds * 1e-6
+
+    if crop is not None:
+        for name, (lower, upper) in crop.target_ranges.items():
+            if name not in metrics:
+                continue
+            width = max(upper - lower, 1e-6)
+            distance = max(0.0, lower - metrics[name], metrics[name] - upper)
+            severity = distance / width
+            stress_severity[name] = severity
+            old_dose = state.stress_dose.get(name, 0.0)
+            state.stress_dose[name] = old_dose * math.exp(-dt_hours / crop.stress_recovery_tau_hours) + severity * dt_hours
+
+        mean_temp = min(crop.upper_temperature_c, state.air_temperature_c)
+        gdd = max(0.0, mean_temp - crop.base_temperature_c) * dt_hours / 24.0
+        state.gdd_c_days += gdd
+        par_mj_m2 = absorbed_par_w * dt_seconds / 1e6
+        stress_factor = math.exp(-sum(stress_severity.values()))
+        growth_kg_m2 = crop.rue_g_per_mj * par_mj_m2 * stress_factor / 1000.0
+        state.biomass_kg_m2 = max(0.0, state.biomass_kg_m2 + growth_kg_m2)
+        state.lai = min(crop.max_lai, state.biomass_kg_m2 * crop.specific_leaf_area_m2_per_kg)
+
+    return {
+        "ppfd_umol_m2_s": ppfd_total,
+        "vpd_kpa": vpd,
+        "relative_humidity_pct": metrics["RH"],
+        "transpiration_l_per_hour": transpiration_l_per_hour,
+        "condensate_kg": condensate_kg,
+        "do_saturation_mg_l": do_sat,
+        "ec_temperature_compensated_mS_cm": ec_temp_compensated,
+    }

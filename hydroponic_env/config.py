@@ -1,0 +1,502 @@
+"""Typed configuration and adapter for existing netzero facility profiles."""
+
+from __future__ import annotations
+
+import copy
+import math
+from dataclasses import asdict, dataclass, field, is_dataclass
+from typing import Dict, Mapping, Optional, Tuple
+
+from netzero.facility import Facility
+
+QUALITY_LABELS = {"measured", "manufacturer", "literature", "estimated", "assumed"}
+
+
+@dataclass(frozen=True)
+class ParameterValue:
+    value: float
+    unit: str
+    quality: str
+    source: str
+    calibration_version: str = "unversioned"
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.value):
+            raise ValueError("parameter value must be finite")
+        if self.quality not in QUALITY_LABELS:
+            raise ValueError(f"quality must be one of {sorted(QUALITY_LABELS)}")
+        if not self.unit:
+            raise ValueError("parameter unit is required")
+        if not self.source:
+            raise ValueError("parameter source is required")
+
+
+@dataclass(frozen=True)
+class SiteConfig:
+    site_id: str = "unspecified"
+    latitude_deg: Optional[float] = None
+    longitude_deg: Optional[float] = None
+    elevation_m: Optional[float] = None
+    timezone: str = "UTC"
+
+
+@dataclass(frozen=True)
+class WeatherPoint:
+    outdoor_temperature_c: float = 25.0
+    relative_humidity_pct: float = 60.0
+    solar_w_m2: float = 0.0
+    wind_speed_m_s: float = 0.0
+    rainfall_mm_h: float = 0.0
+    outdoor_co2_ppm: float = 420.0
+    timestamp: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.relative_humidity_pct <= 100.0:
+            raise ValueError("weather.relative_humidity_pct must be in [0, 100]")
+        if self.solar_w_m2 < 0 or self.wind_speed_m_s < 0 or self.rainfall_mm_h < 0:
+            raise ValueError("weather radiation, wind, and rainfall must be non-negative")
+
+
+@dataclass(frozen=True)
+class GridPoint:
+    timestamp: str
+    tariff_per_kwh: float
+    carbon_kg_per_kwh: float
+    availability_fraction: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not self.timestamp:
+            raise ValueError("grid.timestamp is required")
+        if self.carbon_kg_per_kwh < 0:
+            raise ValueError("grid.carbon_kg_per_kwh must be non-negative")
+        if not 0.0 <= self.availability_fraction <= 1.0:
+            raise ValueError("grid.availability_fraction must be in [0, 1]")
+
+
+@dataclass(frozen=True)
+class CropConfig:
+    crop_id: str
+    cultivar: str = "unspecified"
+    growth_stage: str = "unspecified"
+    target_ranges: Mapping[str, Tuple[float, float]] = field(default_factory=dict)
+    base_temperature_c: float = 5.0
+    upper_temperature_c: float = 35.0
+    rue_g_per_mj: float = 2.5
+    specific_leaf_area_m2_per_kg: float = 20.0
+    extinction_coefficient: float = 0.7
+    max_lai: float = 8.0
+    initial_lai: float = 0.1
+    transpiration_l_per_m2_h_kpa: float = 0.05
+    stress_recovery_tau_hours: float = 72.0
+    ion_uptake_g_per_kg_hour: Mapping[str, float] = field(default_factory=dict)
+    parameters: Mapping[str, ParameterValue] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.crop_id:
+            raise ValueError("crop.crop_id is required")
+        for name, bounds in self.target_ranges.items():
+            if len(bounds) != 2 or bounds[0] > bounds[1]:
+                raise ValueError(f"crop.target_ranges.{name} must be an ordered pair")
+        if self.upper_temperature_c <= self.base_temperature_c:
+            raise ValueError("crop.upper_temperature_c must exceed base temperature")
+        if self.rue_g_per_mj < 0 or self.specific_leaf_area_m2_per_kg <= 0:
+            raise ValueError("crop growth coefficients must be non-negative")
+        if self.extinction_coefficient <= 0 or self.max_lai < 0 or not 0 <= self.initial_lai <= self.max_lai:
+            raise ValueError("crop canopy parameters are invalid")
+        if self.transpiration_l_per_m2_h_kpa < 0 or self.stress_recovery_tau_hours <= 0:
+            raise ValueError("crop transpiration and recovery parameters are invalid")
+
+
+@dataclass(frozen=True)
+class WaterSourceConfig:
+    source_id: str = "unspecified"
+    available_l_per_hour: Optional[float] = None
+    ion_concentration_g_per_l: Mapping[str, float] = field(default_factory=dict)
+    parameters: Mapping[str, ParameterValue] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.available_l_per_hour is not None and self.available_l_per_hour < 0:
+            raise ValueError("water_source.available_l_per_hour must be non-negative")
+        if any(value < 0 for value in self.ion_concentration_g_per_l.values()):
+            raise ValueError("water_source ion concentrations must be non-negative")
+
+
+@dataclass(frozen=True)
+class ReservoirConfig:
+    capacity_l: float = 100.0
+    initial_volume_l: float = 100.0
+    level_volume_curve: Tuple[Tuple[float, float], ...] = ()
+    initial_ions_g: Mapping[str, float] = field(default_factory=dict)
+    source_ions_g_per_l: Mapping[str, float] = field(default_factory=dict)
+    ion_uptake_g_per_hour: Mapping[str, float] = field(default_factory=dict)
+    ion_ec_factor_mS_cm_per_g_l: Mapping[str, float] = field(default_factory=dict)
+    ec_temperature_coefficient_per_c: float = 0.019
+    ph_buffer_capacity_meq_l_per_ph: Optional[float] = None
+    initial_alkalinity_meq_l: float = 2.0
+    reference_alkalinity_meq_l: float = 2.0
+    reference_ph: float = 6.15
+    alkalinity_dose_meq_per_unit: Mapping[str, float] = field(default_factory=dict)
+    alkalinity_uptake_meq_l_per_hour: float = 0.0
+    initial_do_mg_l: float = 8.0
+    oxygen_transfer_per_hour_by_equipment: Mapping[str, float] = field(default_factory=dict)
+    oxygen_demand_mg_l_per_hour_per_kg_m2: float = 0.05
+    crop_water_uptake_l_per_hour: float = 0.0
+    evaporation_l_per_hour: float = 0.0
+    drain_l_per_hour: float = 0.0
+    leak_l_per_hour: float = 0.0
+    stock_solution_l_per_unit: Mapping[str, float] = field(default_factory=dict)
+    ion_dose_g_per_unit: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
+    parameters: Mapping[str, ParameterValue] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.capacity_l <= 0:
+            raise ValueError("reservoir.capacity_l must be positive")
+        if not 0 <= self.initial_volume_l <= self.capacity_l:
+            raise ValueError("reservoir.initial_volume_l must be within capacity")
+        if self.crop_water_uptake_l_per_hour < 0 or self.evaporation_l_per_hour < 0:
+            raise ValueError("reservoir uptake and evaporation rates must be non-negative")
+        if self.ph_buffer_capacity_meq_l_per_ph is not None and self.ph_buffer_capacity_meq_l_per_ph <= 0:
+            raise ValueError("reservoir.ph_buffer_capacity_meq_l_per_ph must be positive")
+        if self.ec_temperature_coefficient_per_c < 0:
+            raise ValueError("reservoir.ec_temperature_coefficient_per_c must be non-negative")
+        if self.initial_do_mg_l < 0 or self.oxygen_demand_mg_l_per_hour_per_kg_m2 < 0:
+            raise ValueError("reservoir dissolved oxygen parameters must be non-negative")
+        previous_level = previous_volume = None
+        for level, volume in self.level_volume_curve:
+            if not 0 <= volume <= self.capacity_l:
+                raise ValueError("reservoir.level_volume_curve volume must be within capacity")
+            if previous_level is not None and (level <= previous_level or volume <= previous_volume):
+                raise ValueError("reservoir.level_volume_curve must increase in both level and volume")
+            previous_level, previous_volume = level, volume
+        for key, value in self.initial_ions_g.items():
+            if value < 0:
+                raise ValueError(f"reservoir.initial_ions_g.{key} must be non-negative")
+
+    def volume_at_level(self, level: float) -> float:
+        """Linearly interpolate a calibrated level-volume curve."""
+        if not self.level_volume_curve:
+            raise ValueError("reservoir level-volume curve is not configured")
+        points = self.level_volume_curve
+        level = float(level)
+        if level <= points[0][0]:
+            return points[0][1]
+        if level >= points[-1][0]:
+            return points[-1][1]
+        for (l0, v0), (l1, v1) in zip(points, points[1:]):
+            if l0 <= level <= l1:
+                return v0 + (v1 - v0) * (level - l0) / (l1 - l0)
+        raise ValueError("level is outside the configured curve")
+
+    def level_at_volume(self, volume_l: float) -> float:
+        """Linearly invert the configured monotonic level-volume curve."""
+        if not self.level_volume_curve:
+            raise ValueError("reservoir level-volume curve is not configured")
+        volume_l = min(self.capacity_l, max(0.0, float(volume_l)))
+        points = self.level_volume_curve
+        if volume_l <= points[0][1]:
+            return points[0][0]
+        if volume_l >= points[-1][1]:
+            return points[-1][0]
+        for (l0, v0), (l1, v1) in zip(points, points[1:]):
+            if v0 <= volume_l <= v1:
+                return l0 + (l1 - l0) * (volume_l - v0) / (v1 - v0)
+        raise ValueError("volume is outside the configured curve")
+
+
+@dataclass(frozen=True)
+class EquipmentConfig:
+    equipment_id: str
+    unit: str
+    levels: Tuple[float, ...]
+    rated_power_w: float = 0.0
+    power_curve: Tuple[Tuple[float, float], ...] = ()
+    energy_wh_per_unit: float = 0.0
+    resource_per_unit: Mapping[str, float] = field(default_factory=dict)
+    effects_per_hour_at_full_output: Mapping[str, float] = field(default_factory=dict)
+    effect_quality: str = "assumed"
+    effect_source: str = "temporary profile prior"
+    actuator_tau_seconds: float = 60.0
+    actuator_ramp_per_second: Optional[float] = None
+    available: bool = True
+    min_on_seconds: float = 0.0
+    min_off_seconds: float = 0.0
+    dead_time_seconds: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.equipment_id:
+            raise ValueError("equipment.equipment_id is required")
+        if not self.levels or any(level < 0 for level in self.levels):
+            raise ValueError(f"equipment.{self.equipment_id}.levels must be non-empty and non-negative")
+        if tuple(sorted(set(self.levels))) != self.levels:
+            raise ValueError(f"equipment.{self.equipment_id}.levels must be unique and sorted")
+        if self.unit not in {"min", "ml", "L", "g", "mol", "s", "fraction", "level"}:
+            raise ValueError(f"equipment.{self.equipment_id}.unit is unsupported: {self.unit}")
+        if self.rated_power_w < 0 or self.energy_wh_per_unit < 0:
+            raise ValueError(f"equipment.{self.equipment_id} energy parameters must be non-negative")
+        previous_output = -1.0
+        for output, power in self.power_curve:
+            if not 0.0 <= output <= 1.0 or power < 0 or output <= previous_output:
+                raise ValueError(f"equipment.{self.equipment_id}.power_curve must increase by output in [0, 1]")
+            previous_output = output
+        if any(value < 0 for value in self.resource_per_unit.values()):
+            raise ValueError(f"equipment.{self.equipment_id}.resource_per_unit values must be non-negative")
+        if self.actuator_tau_seconds <= 0:
+            raise ValueError(f"equipment.{self.equipment_id}.actuator_tau_seconds must be positive")
+        if self.actuator_ramp_per_second is not None and self.actuator_ramp_per_second <= 0:
+            raise ValueError(f"equipment.{self.equipment_id}.actuator_ramp_per_second must be positive")
+        if self.effect_quality not in QUALITY_LABELS:
+            raise ValueError(f"equipment.{self.equipment_id}.effect_quality is invalid")
+
+    @property
+    def min_level(self) -> float:
+        return self.levels[0]
+
+    @property
+    def max_level(self) -> float:
+        return self.levels[-1]
+
+    def power_at(self, output: float) -> float:
+        if not self.power_curve:
+            return self.rated_power_w * min(1.0, max(0.0, output))
+        output = min(1.0, max(0.0, output))
+        points = ((0.0, 0.0),) + self.power_curve
+        if output <= points[0][0]:
+            return points[0][1]
+        for (u0, p0), (u1, p1) in zip(points, points[1:]):
+            if output <= u1:
+                return p0 + (p1 - p0) * (output - u0) / max(u1 - u0, 1e-9)
+        return points[-1][1]
+
+
+@dataclass(frozen=True)
+class EnvironmentConfig:
+    facility_id: str
+    site: SiteConfig = field(default_factory=SiteConfig)
+    crop: Optional[CropConfig] = None
+    water_source: WaterSourceConfig = field(default_factory=WaterSourceConfig)
+    grid_profile: Tuple[GridPoint, ...] = ()
+    energy: "EnergyConfig" = field(default_factory=lambda: EnergyConfig())
+    decision_interval_minutes: int = 15
+    physics_step_minutes: int = 5
+    reservoir: ReservoirConfig = field(default_factory=ReservoirConfig)
+    equipment: Tuple[EquipmentConfig, ...] = ()
+    initial_air_temperature_c: float = 25.0
+    initial_water_temperature_c: float = 22.0
+    initial_flow_ratio: float = 1.0
+    initial_auxiliary_sensors: Mapping[str, float] = field(
+        default_factory=lambda: {"pH": 6.15, "EC": 1.5, "turbidity": 0.5}
+    )
+    thermal_capacity_air_j_k: float = 100000.0
+    thermal_capacity_water_j_k: Optional[float] = None
+    envelope_ua_w_k: float = 30.0
+    air_solar_gain_m2: float = 1.0
+    water_solar_gain_w: float = 0.0
+    water_air_ua_w_k: float = 5.0
+    flow_decay_per_hour: float = 0.05
+    flow_floor_ratio: float = 0.4
+    flow_max_ratio: float = 1.06
+    air_dry_mass_kg: float = 1000.0
+    air_pressure_kpa: float = 101.325
+    solar_par_fraction: float = 0.48
+    par_to_ppfd_umol_per_j: float = 2.0
+    photon_energy_j_per_umol: float = 0.218
+    canopy_heat_capacity_j_k: float = 10000.0
+    canopy_convective_ua_w_k: float = 20.0
+    canopy_radiative_absorptivity: float = 0.5
+    latent_heat_vaporization_j_kg: float = 2450000.0
+    sensor_noise_sd: Mapping[str, float] = field(default_factory=dict)
+    sensor_dropout_probability: Mapping[str, float] = field(default_factory=dict)
+    sensor_bias: Mapping[str, float] = field(default_factory=dict)
+    default_weather: WeatherPoint = field(default_factory=WeatherPoint)
+    max_episode_steps: Optional[int] = None
+    parameters: Mapping[str, ParameterValue] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.facility_id:
+            raise ValueError("facility_id is required")
+        if self.decision_interval_minutes <= 0 or self.physics_step_minutes <= 0:
+            raise ValueError("decision and physics intervals must be positive")
+        if self.thermal_capacity_air_j_k <= 0:
+            raise ValueError("thermal_capacity_air_j_k must be positive")
+        if self.thermal_capacity_water_j_k is not None and self.thermal_capacity_water_j_k <= 0:
+            raise ValueError("thermal_capacity_water_j_k must be positive")
+        if self.envelope_ua_w_k < 0 or self.water_air_ua_w_k < 0:
+            raise ValueError("thermal UA values must be non-negative")
+        if self.air_dry_mass_kg <= 0 or self.air_pressure_kpa <= 0:
+            raise ValueError("air mass and pressure must be positive")
+        if self.canopy_heat_capacity_j_k <= 0 or self.canopy_convective_ua_w_k < 0:
+            raise ValueError("canopy thermal parameters are invalid")
+        if not 0.0 <= self.solar_par_fraction <= 1.0:
+            raise ValueError("solar_par_fraction must be in [0, 1]")
+        ids = [equipment.equipment_id for equipment in self.equipment]
+        if len(ids) != len(set(ids)):
+            raise ValueError("equipment ids must be unique")
+        timestamps = [point.timestamp for point in self.grid_profile]
+        if timestamps != sorted(timestamps) or len(timestamps) != len(set(timestamps)):
+            raise ValueError("grid_profile timestamps must be unique and chronological")
+        for name, probability in self.sensor_dropout_probability.items():
+            if not 0.0 <= probability <= 1.0:
+                raise ValueError(f"sensor_dropout_probability.{name} must be in [0, 1]")
+
+    @property
+    def substeps_per_decision(self) -> int:
+        return len(self.physics_substep_durations_seconds)
+
+    @property
+    def physics_substep_durations_seconds(self) -> Tuple[int, ...]:
+        interval_s = self.decision_interval_minutes * 60
+        nominal_s = self.physics_step_minutes * 60
+        full_steps, remainder_s = divmod(interval_s, nominal_s)
+        return (nominal_s,) * full_steps + ((remainder_s,) if remainder_s else ())
+
+    @property
+    def effective_water_heat_capacity_j_k(self) -> float:
+        if self.thermal_capacity_water_j_k is not None:
+            return self.thermal_capacity_water_j_k
+        return self.reservoir.capacity_l * 4186.0
+
+
+@dataclass(frozen=True)
+class EnergyConfig:
+    pv_area_m2: float = 0.0
+    pv_efficiency_ref: float = 0.2
+    pv_temperature_coefficient_per_c: float = -0.004
+    pv_reference_temperature_c: float = 25.0
+    pv_inverter_limit_w: Optional[float] = None
+    auxiliary_load_w: float = 0.0
+    battery_capacity_wh: float = 0.0
+    battery_initial_soc: float = 0.5
+    battery_min_soc: float = 0.1
+    battery_max_soc: float = 0.9
+    battery_max_charge_w: float = 0.0
+    battery_max_discharge_w: float = 0.0
+    battery_charge_efficiency: float = 0.95
+    battery_discharge_efficiency: float = 0.95
+    battery_degradation_per_kwh: float = 0.00001
+    battery_thermal_time_constant_hours: float = 24.0
+    battery_heat_c_per_kwh: float = 0.05
+    grid_import_limit_w: Optional[float] = None
+    grid_export_limit_w: float = 0.0
+    grid_available_fraction: float = 1.0
+    parameters: Mapping[str, ParameterValue] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.pv_area_m2 < 0 or self.auxiliary_load_w < 0:
+            raise ValueError("PV area and auxiliary load must be non-negative")
+        if not 0 <= self.pv_efficiency_ref <= 1:
+            raise ValueError("pv_efficiency_ref must be in [0, 1]")
+        if self.pv_inverter_limit_w is not None and self.pv_inverter_limit_w < 0:
+            raise ValueError("pv_inverter_limit_w must be non-negative")
+        if self.battery_capacity_wh < 0 or self.battery_max_charge_w < 0 or self.battery_max_discharge_w < 0:
+            raise ValueError("battery capacity and power limits must be non-negative")
+        if not 0 <= self.battery_min_soc <= self.battery_initial_soc <= self.battery_max_soc <= 1:
+            raise ValueError("battery SOC values must satisfy min <= initial <= max within [0, 1]")
+        if not 0 < self.battery_charge_efficiency <= 1 or not 0 < self.battery_discharge_efficiency <= 1:
+            raise ValueError("battery efficiencies must be in (0, 1]")
+        if self.battery_degradation_per_kwh < 0 or self.battery_thermal_time_constant_hours <= 0:
+            raise ValueError("battery degradation and thermal parameters are invalid")
+        if self.battery_heat_c_per_kwh < 0:
+            raise ValueError("battery_heat_c_per_kwh must be non-negative")
+        if self.grid_import_limit_w is not None and self.grid_import_limit_w < 0:
+            raise ValueError("grid_import_limit_w must be non-negative")
+        if self.grid_export_limit_w < 0 or not 0 <= self.grid_available_fraction <= 1:
+            raise ValueError("grid limits and availability are invalid")
+
+
+def config_to_dict(config: EnvironmentConfig) -> Dict[str, object]:
+    """Return a JSON-compatible episode configuration with parameter metadata."""
+    def convert(value):
+        if is_dataclass(value):
+            return {key: convert(item) for key, item in asdict(value).items()}
+        if isinstance(value, Mapping):
+            return {str(key): convert(item) for key, item in value.items()}
+        if isinstance(value, (tuple, list)):
+            return [convert(item) for item in value]
+        return value
+
+    return convert(config)
+
+
+def config_from_netzero_facility(
+    facility: Facility,
+    *,
+    decision_interval_minutes: int = 15,
+    physics_step_minutes: int = 5,
+    reservoir: Optional[ReservoirConfig] = None,
+) -> EnvironmentConfig:
+    """Adapt a legacy profile and scale its per-step command levels.
+
+    Legacy device effects are model priors, not validated physical parameters.
+    They are converted to approximate full-output changes per hour and labeled
+    as assumed. Reservoir and thermal defaults are also explicitly assumed.
+    """
+    if facility.step_minutes <= 0:
+        raise ValueError("legacy facility step_minutes must be positive")
+    ratio = decision_interval_minutes / facility.step_minutes
+    equipment = []
+    for device in facility.devices:
+        levels = tuple(sorted({round(level * ratio, 8) for level in device.levels}))
+        effects: Dict[str, float] = {}
+        for effect in device.effects:
+            if effect.var == "water_temperature" and effect.model == "direct":
+                effects["water_heat_delta_c_per_hour"] = effect.prior * max(device.levels)
+            elif effect.var == "water_temperature" and effect.model == "exchange":
+                effects["water_exchange_per_hour"] = effect.prior * max(device.levels)
+            elif effect.var == "flow_ratio":
+                effects["flow_delta_per_hour"] = effect.prior * max(device.levels)
+        if "air_exchange" in device.functions:
+            effects["air_exchange_per_hour"] = 0.5
+        equipment.append(
+            EquipmentConfig(
+                equipment_id=device.id,
+                unit=device.unit,
+                levels=levels,
+                rated_power_w=device.power_w,
+                energy_wh_per_unit=device.energy_wh_per_unit,
+                resource_per_unit=copy.deepcopy(device.resource_per_unit),
+                effects_per_hour_at_full_output=effects,
+                effect_quality="assumed",
+                effect_source=f"legacy prior from facility {facility.facility_id}",
+                available=True,
+            )
+        )
+
+    res = reservoir or ReservoirConfig(
+        capacity_l=100.0,
+        initial_volume_l=100.0,
+        parameters={
+            "capacity_l": ParameterValue(100.0, "L", "assumed", "adapter default; replace with tank calibration"),
+            "initial_volume_l": ParameterValue(100.0, "L", "assumed", "adapter default; replace with level reading"),
+        },
+    )
+    return EnvironmentConfig(
+        facility_id=facility.facility_id,
+        decision_interval_minutes=decision_interval_minutes,
+        physics_step_minutes=physics_step_minutes,
+        reservoir=res,
+        equipment=tuple(equipment),
+        initial_air_temperature_c=25.0,
+        initial_water_temperature_c=22.0,
+        thermal_capacity_air_j_k=100000.0,
+        envelope_ua_w_k=30.0,
+        water_air_ua_w_k=5.0,
+        parameters={
+            "thermal_capacity_air_j_k": ParameterValue(100000.0, "J/K", "assumed", "adapter MVP default"),
+            "envelope_ua_w_k": ParameterValue(30.0, "W/K", "assumed", "adapter MVP default"),
+            "water_air_ua_w_k": ParameterValue(5.0, "W/K", "assumed", "adapter MVP default"),
+            "air_exchange_per_hour": ParameterValue(0.5, "1/h", "assumed", "legacy air_exchange capability default"),
+        },
+    )
+
+
+def netzero_facility_for_interval(facility: Facility, decision_interval_minutes: int = 15) -> Facility:
+    """Return a copied legacy facility whose command levels fit the new interval."""
+    if facility.step_minutes <= 0 or decision_interval_minutes <= 0:
+        raise ValueError("step intervals must be positive")
+    adapted = copy.deepcopy(facility)
+    ratio = decision_interval_minutes / facility.step_minutes
+    for device in adapted.devices:
+        device.levels = sorted({round(level * ratio, 8) for level in device.levels})
+        device.min_level *= ratio
+    adapted.step_minutes = decision_interval_minutes
+    return adapted

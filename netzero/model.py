@@ -52,6 +52,7 @@ class LearnedDynamics:
     def __init__(self, facility: Facility, learn: bool = True, forgetting: float = 0.995) -> None:
         self.learn = learn
         self.lam = float(forgetting)
+        self.step_fraction_of_hour = float(facility.step_minutes) / 60.0
         self.models: Dict[str, _VarModel] = {}
         self.n_updates = 0
         self.rebuild(facility)
@@ -66,15 +67,15 @@ class LearnedDynamics:
         for var in MODELED_VARS:
             feats: List[Tuple[str, Optional[str]]] = [("bias", None)]
             prior: List[float] = [0.0]
-            sd: List[float] = [BASE_PRIOR_SD["bias"].get(var, 0.05)]
+            sd: List[float] = [BASE_PRIOR_SD["bias"].get(var, 0.05) * self.step_fraction_of_hour]
             if var == "water_temperature":
                 feats.append(("ambient", None))
-                prior.append(float(facility.prior_thermal_coupling))
-                sd.append(BASE_PRIOR_SD["ambient"]["water_temperature"])
+                prior.append(float(facility.prior_thermal_coupling) * self.step_fraction_of_hour)
+                sd.append(BASE_PRIOR_SD["ambient"]["water_temperature"] * self.step_fraction_of_hour)
             if var in BASE_PRIOR_SD["sun"]:
                 feats.append(("sun", None))
                 prior.append(0.0)
-                sd.append(BASE_PRIOR_SD["sun"][var])
+                sd.append(BASE_PRIOR_SD["sun"][var] * self.step_fraction_of_hour)
             for d in facility.devices:
                 for e in d.effects:
                     if e.var != var:

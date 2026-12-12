@@ -9,7 +9,7 @@ D 탄소 반영        FuzzyOptimizer(carbon)   C + hourly carbon intensity and 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .facility import Control, Facility, FUNCTIONS
 from .fuzzy import CropModel
@@ -30,11 +30,21 @@ class Controller:
     name = "controller"
     model: Optional[LearnedDynamics] = None
 
+    @staticmethod
+    def _invalid_inputs(obs: Mapping[str, float], required: Sequence[str]) -> List[str]:
+        valid_mask = getattr(obs, "valid_mask", None)
+        if valid_mask is None:
+            return []
+        return [name for name in required if not valid_mask.get(name, False)]
+
     def decide(self, obs: Mapping[str, float], ctx: Context) -> Tuple[Control, Dict[str, object]]:
         raise NotImplementedError
 
     def observe(self, obs: Mapping[str, float], control: Control, ctx: Context, obs_next: Mapping[str, float]) -> None:
         if self.model is not None:
+            modeled = ("water_temperature", "flow_ratio", "EC", "turbidity")
+            if self._invalid_inputs(obs, modeled) or self._invalid_inputs(obs_next, modeled):
+                return
             self.model.update(obs, control, ctx.climate.outdoor_temp(ctx.t), ctx.climate.sun(ctx.t), obs_next)
 
     def set_facility(self, facility: Facility) -> None:
@@ -57,6 +67,9 @@ class ThresholdController(Controller):
         self.model = None
 
     def decide(self, obs: Mapping[str, float], ctx: Context) -> Tuple[Control, Dict[str, object]]:
+        invalid = self._invalid_inputs(obs, ("water_temperature", "flow_ratio", "EC", "turbidity"))
+        if invalid:
+            return self.facility.idle_control(), {"mode": "sensor_invalid", "invalid_inputs": invalid}
         tg = self.crop.targets
         wt, fr, ec = obs["water_temperature"], obs["flow_ratio"], obs["EC"]
         outdoor = ctx.climate.outdoor_temp(ctx.t)
@@ -256,6 +269,11 @@ class FuzzyOptimizer(Controller):
 
     # ------------------------------------------------------------------
     def decide(self, obs: Mapping[str, float], ctx: Context) -> Tuple[Control, Dict[str, object]]:
+        invalid = self._invalid_inputs(obs, ("water_temperature", "pH", "EC", "flow_ratio", "turbidity"))
+        if invalid:
+            u = self.facility.idle_control()
+            self.prev = u
+            return u, {"mode": "sensor_invalid", "invalid_inputs": invalid}
         ev_now = self.crop.evaluate(obs)
         if not self.always and not ev_now.is_alert:
             u = self.facility.idle_control()

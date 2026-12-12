@@ -1,0 +1,608 @@
+"""Substepped physical environment for the initial hydroponic MVP."""
+
+from __future__ import annotations
+
+import copy
+import math
+import random
+from dataclasses import replace
+from typing import Dict, Mapping, Optional, Union
+
+from .actions import Action
+from .config import EnvironmentConfig, EquipmentConfig, GridPoint, WeatherPoint
+from .energy import dispatch_power
+from .observations import Observation, StepResult
+from .rootzone import advance_rootzone_crop, humidity_ratio_from_rh, transpiration_demand_l_per_hour
+from .state import PhysicalState
+
+ActionInput = Union[Action, Mapping[str, float]]
+
+
+class HydroponicEnvironment:
+    """Physical state simulator; it contains no controller or reward logic."""
+
+    def __init__(self, config: EnvironmentConfig):
+        self.config = config
+        self.rng = random.Random()
+        self.state: Optional[PhysicalState] = None
+        self.step_count = 0
+        self.trace = []
+        self._last_observation: Dict[str, float] = {}
+        self._observation_age: Dict[str, float] = {}
+        self._command_fraction: Dict[str, float] = {}
+        self._delayed_fraction: Dict[str, float] = {}
+        self._pending_fraction: Dict[str, float] = {}
+        self._pending_seconds: Dict[str, float] = {}
+        self._availability_override: Dict[str, bool] = {}
+        self._effect_scale: Dict[str, float] = {}
+        self._sensor_faults: Dict[str, Dict[str, object]] = {}
+
+    def reset(self, *, seed: int = 0, weather: Optional[WeatherPoint] = None):
+        self.rng = random.Random(seed)
+        self.step_count = 0
+        self.trace = []
+        self._last_observation = {}
+        self._observation_age = {}
+        self._command_fraction = {item.equipment_id: 0.0 for item in self.config.equipment}
+        self._delayed_fraction = dict(self._command_fraction)
+        self._pending_fraction = dict(self._command_fraction)
+        self._pending_seconds = dict(self._command_fraction)
+        self._availability_override = {}
+        self._effect_scale = {item.equipment_id: 1.0 for item in self.config.equipment}
+        self._sensor_faults = {}
+        self.state = PhysicalState(
+            time_seconds=0.0,
+            air_temperature_c=self.config.initial_air_temperature_c,
+            water_temperature_c=self.config.initial_water_temperature_c,
+            reservoir_volume_l=self.config.reservoir.initial_volume_l,
+            ion_mass_g={key: float(value) for key, value in self.config.reservoir.initial_ions_g.items()},
+            flow_ratio=self.config.initial_flow_ratio,
+            air_humidity_ratio_kg_kg=humidity_ratio_from_rh(
+                self.config.initial_air_temperature_c,
+                (weather or self.config.default_weather).relative_humidity_pct,
+                self.config.air_pressure_kpa,
+            ),
+            canopy_temperature_c=self.config.initial_air_temperature_c,
+            dissolved_oxygen_mg_l=self.config.reservoir.initial_do_mg_l,
+            alkalinity_meq_l=self.config.reservoir.initial_alkalinity_meq_l,
+            ph=float(self.config.initial_auxiliary_sensors.get("pH", self.config.reservoir.reference_ph)),
+            ec25_mS_cm=float(self.config.initial_auxiliary_sensors.get("EC", 1.5)),
+            biomass_kg_m2=(
+                self.config.crop.initial_lai / max(self.config.crop.specific_leaf_area_m2_per_kg, 1e-9)
+                if self.config.crop is not None else 0.0
+            ),
+            lai=self.config.crop.initial_lai if self.config.crop is not None else 0.0,
+            battery_soc=self.config.energy.battery_initial_soc,
+            battery_temperature_c=self.config.initial_air_temperature_c,
+            auxiliary_sensors={key: float(value) for key, value in self.config.initial_auxiliary_sensors.items()},
+            actuator_output={item.equipment_id: 0.0 for item in self.config.equipment},
+            actuator_on_seconds={item.equipment_id: 0.0 for item in self.config.equipment},
+            actuator_off_seconds={item.equipment_id: item.min_off_seconds for item in self.config.equipment},
+        )
+        observation = self._observe(weather or self.config.default_weather)
+        return observation, {"seed": seed, "facility_id": self.config.facility_id}
+
+    def observe(self, weather: Optional[WeatherPoint] = None) -> Observation:
+        self._require_state()
+        return self._observe(weather or self.config.default_weather)
+
+    def degrade_device(self, equipment_id: str, factor: float) -> None:
+        if equipment_id not in {item.equipment_id for item in self.config.equipment}:
+            raise KeyError(equipment_id)
+        if not 0.0 <= factor <= 1.0:
+            raise ValueError("degradation factor must be in [0, 1]")
+        self._effect_scale[equipment_id] = self._effect_scale.get(equipment_id, 1.0) * factor
+
+    def remove_device(self, equipment_id: str) -> None:
+        if equipment_id not in {item.equipment_id for item in self.config.equipment}:
+            raise KeyError(equipment_id)
+        self._availability_override[equipment_id] = False
+
+    def set_sensor_fault(self, sensor_id: str, kind: str, value: float = 0.0) -> None:
+        if kind not in {"dropout", "stuck", "drift", "spike"}:
+            raise ValueError(f"unsupported sensor fault: {kind}")
+        state = self._require_state()
+        self._sensor_faults[sensor_id] = {
+            "kind": kind,
+            "value": float(value),
+            "start_time_seconds": state.time_seconds,
+        }
+
+    def clear_sensor_fault(self, sensor_id: str) -> None:
+        self._sensor_faults.pop(sensor_id, None)
+
+    def step(
+        self,
+        action: ActionInput,
+        *,
+        weather: Optional[WeatherPoint] = None,
+        grid_point: Optional[GridPoint] = None,
+        water_available_l_per_hour: Optional[float] = None,
+    ) -> StepResult:
+        state = self._require_state()
+        state_before = {
+            "air_temperature_c": state.air_temperature_c,
+            "water_temperature_c": state.water_temperature_c,
+            "flow_ratio": state.flow_ratio,
+            "reservoir_volume_l": state.reservoir_volume_l,
+        }
+        requested = dict(action.requested if isinstance(action, Action) else action)
+        active_weather = weather or self.config.default_weather
+        if grid_point is None and self.config.grid_profile and self.step_count >= len(self.config.grid_profile):
+            raise RuntimeError("grid_profile has no point for the current decision interval")
+        grid = grid_point or (self.config.grid_profile[self.step_count] if self.config.grid_profile else None)
+        equipment = {
+            item.equipment_id: replace(
+                item,
+                available=item.available and self._availability_override.get(item.equipment_id, True),
+                effects_per_hour_at_full_output={
+                    key: value * self._effect_scale.get(item.equipment_id, 1.0)
+                    for key, value in item.effects_per_hour_at_full_output.items()
+                },
+            )
+            for item in self.config.equipment
+        }
+        battery_charge_w = float(requested.pop("battery_charge_w", 0.0))
+        battery_discharge_w = float(requested.pop("battery_discharge_w", 0.0))
+        if not math.isfinite(battery_charge_w) or not math.isfinite(battery_discharge_w):
+            raise ValueError("battery power actions must be finite")
+        if battery_charge_w < 0 or battery_discharge_w < 0:
+            raise ValueError("battery power actions must be non-negative")
+        if battery_charge_w > 0 and battery_discharge_w > 0:
+            raise ValueError("battery cannot charge and discharge simultaneously")
+        unknown = sorted(set(requested) - set(equipment))
+        requested_battery = {
+            "battery_charge_w": battery_charge_w,
+            "battery_discharge_w": battery_discharge_w,
+        }
+
+        feasible: Dict[str, float] = {}
+        for equipment_id, item in equipment.items():
+            raw = float(requested.get(equipment_id, item.min_level))
+            if not math.isfinite(raw):
+                raise ValueError(f"action.{equipment_id} must be finite")
+            bounded = min(max(raw, item.min_level), item.max_level) if item.available else 0.0
+            target = bounded / item.max_level if item.max_level > 0 else 0.0
+            current = state.actuator_output[equipment_id]
+            if target < 0.5 <= current and state.actuator_on_seconds[equipment_id] < item.min_on_seconds:
+                target = self._command_fraction[equipment_id]
+            elif current < 0.5 <= target and state.actuator_off_seconds[equipment_id] < item.min_off_seconds:
+                target = 0.0
+            feasible[equipment_id] = target * item.max_level
+            self._command_fraction[equipment_id] = target
+
+        interval_seconds = float(self.config.decision_interval_minutes * 60)
+        substep_durations = self.config.physics_substep_durations_seconds
+        substeps = len(substep_durations)
+        average_outputs = {equipment_id: 0.0 for equipment_id in equipment}
+        device_energy_wh = {equipment_id: 0.0 for equipment_id in equipment}
+        totals = {
+            "device_load_kwh": 0.0,
+            "total_load_kwh": 0.0,
+            "pv_kwh": 0.0,
+            "pv_self_consumption_kwh": 0.0,
+            "grid_import_kwh": 0.0,
+            "grid_export_kwh": 0.0,
+            "battery_charge_kwh": 0.0,
+            "battery_discharge_kwh": 0.0,
+            "battery_throughput_kwh": 0.0,
+            "carbon_kg": 0.0,
+            "cost": 0.0,
+            "pv_curtailment_kwh": 0.0,
+            "unmet_load_kwh": 0.0,
+            "condensate_kg": 0.0,
+        }
+        resource_deltas: Dict[str, float] = {}
+        ion_residuals: Dict[str, float] = {}
+        water_residual = 0.0
+        overflow_l = 0.0
+        power_residual_max_w = 0.0
+        for step_duration in substep_durations:
+            dt_seconds = float(step_duration)
+            outputs = self._advance_actuators(equipment, dt_seconds)
+            load_w = self._equipment_load_w(outputs, equipment, interval_seconds)
+            requested_load_w = load_w
+            soc_before = state.battery_soc
+            dispatch = dispatch_power(
+                load_w=load_w,
+                weather=active_weather,
+                air_temperature_c=state.air_temperature_c,
+                duration_seconds=dt_seconds,
+                energy=self.config.energy,
+                grid=grid,
+                battery_soc=soc_before,
+                battery_charge_request_w=battery_charge_w,
+                battery_discharge_request_w=battery_discharge_w,
+            )
+            requested_unmet_w = dispatch["unmet_load_w"]
+            device_service_w = max(0.0, dispatch["served_load_w"] - self.config.energy.auxiliary_load_w)
+            service_fraction = min(1.0, device_service_w / load_w) if load_w > 0 else 1.0
+            if service_fraction < 1.0:
+                outputs = {equipment_id: output * service_fraction for equipment_id, output in outputs.items()}
+                for equipment_id, output in outputs.items():
+                    state.actuator_output[equipment_id] = output
+                load_w = self._equipment_load_w(outputs, equipment, interval_seconds)
+                dispatch = dispatch_power(
+                    load_w=load_w,
+                    weather=active_weather,
+                    air_temperature_c=state.air_temperature_c,
+                    duration_seconds=dt_seconds,
+                    energy=self.config.energy,
+                    grid=grid,
+                    battery_soc=soc_before,
+                    battery_charge_request_w=battery_charge_w,
+                    battery_discharge_request_w=battery_discharge_w,
+                )
+            actual_unmet_w = max(requested_unmet_w, requested_load_w - load_w)
+            dispatch["unmet_load_w"] = actual_unmet_w
+
+            state.battery_soc = dispatch["battery_soc"]
+            throughput_kwh = dispatch["battery_throughput_wh"] / 1000.0
+            state.battery_health = max(
+                0.0,
+                state.battery_health - self.config.energy.battery_degradation_per_kwh * throughput_kwh,
+            )
+            if self.config.energy.battery_capacity_wh > 0:
+                state.battery_equivalent_full_cycles += (
+                    dispatch["battery_throughput_wh"] / (2.0 * self.config.energy.battery_capacity_wh)
+                )
+            state.battery_temperature_c += (
+                (state.air_temperature_c - state.battery_temperature_c)
+                * dt_seconds / (self.config.energy.battery_thermal_time_constant_hours * 3600.0)
+                + self.config.energy.battery_heat_c_per_kwh * throughput_kwh
+            )
+            state.pv_power_w = dispatch["pv_w"]
+            state.grid_import_w = dispatch["grid_import_w"]
+            state.grid_export_w = dispatch["grid_export_w"]
+            state.unmet_load_w = dispatch["unmet_load_w"]
+            power_residual_max_w = max(power_residual_max_w, abs(dispatch["power_balance_residual_w"]))
+            dt_h = dt_seconds / 3600.0
+            totals["device_load_kwh"] += load_w * dt_h / 1000.0
+            totals["total_load_kwh"] += (load_w + self.config.energy.auxiliary_load_w) * dt_h / 1000.0
+            for key, source_key in (
+                ("pv_kwh", "pv_w"),
+                ("pv_self_consumption_kwh", "pv_self_consumption_w"),
+                ("grid_import_kwh", "grid_import_kwh"),
+                ("grid_export_kwh", "grid_export_kwh"),
+                ("battery_charge_kwh", "battery_charge_w"),
+                ("battery_discharge_kwh", "battery_discharge_w"),
+                ("battery_throughput_kwh", "battery_throughput_wh"),
+                ("pv_curtailment_kwh", "pv_curtailment_w"),
+                ("unmet_load_kwh", "unmet_load_w"),
+            ):
+                value = dispatch[source_key]
+                if source_key.endswith("_w"):
+                    value *= dt_h / 1000.0
+                elif source_key.endswith("_wh"):
+                    value /= 1000.0
+                elif key == "unmet_load_kwh":
+                    value = actual_unmet_w * dt_h / 1000.0
+                totals[key] += value
+            totals["carbon_kg"] += dispatch["carbon_kg"]
+            totals["cost"] += dispatch["cost"]
+
+            for equipment_id, output in outputs.items():
+                item = equipment[equipment_id]
+                average_outputs[equipment_id] += output * dt_seconds / interval_seconds
+                if item.unit == "min":
+                    device_energy_wh[equipment_id] += item.power_at(output) * dt_seconds / 3600.0
+                else:
+                    device_energy_wh[equipment_id] += (
+                        item.energy_wh_per_unit * item.max_level * output * dt_seconds / interval_seconds
+                    )
+                for resource, coefficient in item.resource_per_unit.items():
+                    amount = coefficient * item.max_level * output * dt_seconds / interval_seconds
+                    resource_deltas[resource] = resource_deltas.get(resource, 0.0) + amount
+
+            old_volume = state.reservoir_volume_l
+            old_ions = dict(state.ion_mass_g)
+            water_in_l = sum(
+                item.resource_per_unit.get("water_l", 0.0) * item.max_level * outputs[equipment_id]
+                * dt_seconds / interval_seconds
+                for equipment_id, item in equipment.items()
+            )
+            hours = dt_seconds / 3600.0
+            max_source_l = (
+                water_available_l_per_hour
+                if water_available_l_per_hour is not None
+                else self.config.water_source.available_l_per_hour
+            )
+            if max_source_l is not None:
+                water_in_l = min(water_in_l, max_source_l * hours)
+            source_in_l = 0.0
+            net_water_addition = water_in_l + source_in_l
+
+            ion_additions: Dict[str, float] = {}
+            source_ions = dict(self.config.reservoir.source_ions_g_per_l)
+            source_ions.update(self.config.water_source.ion_concentration_g_per_l)
+            for ion, concentration in source_ions.items():
+                ion_additions[ion] = concentration * net_water_addition
+            for equipment_id, item in equipment.items():
+                action_units = item.max_level * outputs[equipment_id] * dt_seconds / interval_seconds
+                stock_l = self.config.reservoir.stock_solution_l_per_unit.get(equipment_id, 0.0) * action_units
+                net_water_addition += stock_l
+                for ion, dose_per_unit in self.config.reservoir.ion_dose_g_per_unit.get(equipment_id, {}).items():
+                    ion_additions[ion] = ion_additions.get(ion, 0.0) + dose_per_unit * action_units
+
+            transpiration_demand = transpiration_demand_l_per_hour(state, self.config)
+            base_water_out_l_per_hour = (self.config.reservoir.crop_water_uptake_l_per_hour
+                           + self.config.reservoir.evaporation_l_per_hour
+                           + self.config.reservoir.drain_l_per_hour
+                           + self.config.reservoir.leak_l_per_hour)
+            actual_transpiration = min(
+                transpiration_demand,
+                max(0.0, (old_volume + net_water_addition) / max(hours, 1e-9) - base_water_out_l_per_hour),
+            )
+            water_out_l = (base_water_out_l_per_hour + actual_transpiration) * hours
+            unconstrained_volume = old_volume + net_water_addition - water_out_l
+            overflow = max(0.0, unconstrained_volume - self.config.reservoir.capacity_l)
+            new_volume = min(self.config.reservoir.capacity_l, max(0.0, unconstrained_volume))
+            actual_out_l = min(old_volume + net_water_addition, water_out_l + overflow)
+            water_residual += old_volume + net_water_addition - actual_out_l - new_volume
+            overflow_l += overflow
+
+            ion_uptake_rates = dict(self.config.reservoir.ion_uptake_g_per_hour)
+            if self.config.crop is not None:
+                for ion, uptake_per_kg_h in self.config.crop.ion_uptake_g_per_kg_hour.items():
+                    ion_uptake_rates[ion] = ion_uptake_rates.get(ion, 0.0) + uptake_per_kg_h * state.biomass_kg_m2
+            for ion in set(old_ions) | set(ion_additions) | set(ion_uptake_rates):
+                mass_before = old_ions.get(ion, 0.0)
+                added = ion_additions.get(ion, 0.0)
+                concentration = (mass_before + added) / max(old_volume + net_water_addition, 1e-9)
+                removed_by_water = concentration * actual_out_l
+                uptake = min(max(0.0, mass_before + added - removed_by_water),
+                             ion_uptake_rates.get(ion, 0.0) * hours)
+                mass_after = max(0.0, mass_before + added - removed_by_water - uptake)
+                state.ion_mass_g[ion] = mass_after
+                ion_residuals[ion] = ion_residuals.get(ion, 0.0) + mass_before + added - removed_by_water - uptake - mass_after
+
+            state.reservoir_volume_l = new_volume
+            resource_deltas["water_in_l"] = resource_deltas.get("water_in_l", 0.0) + water_in_l + source_in_l
+            resource_deltas["water_out_l"] = resource_deltas.get("water_out_l", 0.0) + actual_out_l
+            resource_deltas["overflow_l"] = overflow_l
+
+            self._advance_physics(active_weather, outputs, equipment, dt_seconds)
+            rootzone_info = advance_rootzone_crop(
+                state, self.config, active_weather, outputs, equipment, dt_seconds, actual_transpiration
+            )
+            totals["condensate_kg"] += rootzone_info["condensate_kg"]
+            resource_deltas["transpiration_l"] = resource_deltas.get("transpiration_l", 0.0) + actual_transpiration * hours
+            state.time_seconds += dt_seconds
+
+        self.step_count += 1
+        observation = self._observe(active_weather)
+        terminated = False
+        truncated = self.config.max_episode_steps is not None and self.step_count >= self.config.max_episode_steps
+        info = {
+            "action": {
+                "requested": requested,
+                "feasible": feasible,
+                "battery_requested": requested_battery,
+                "battery_actual_average_w": {
+                    "charge": totals["battery_charge_kwh"] * 3600.0 / interval_seconds * 1000.0,
+                    "discharge": totals["battery_discharge_kwh"] * 3600.0 / interval_seconds * 1000.0,
+                },
+                "actual_average_output": average_outputs,
+            },
+            "resources": {
+                **resource_deltas,
+                **totals,
+                "energy_wh": totals["device_load_kwh"] * 1000.0,
+                "carbon_kg": totals["carbon_kg"],
+                "cost": totals["cost"],
+                "device_energy_wh": device_energy_wh,
+            },
+            "diagnostics": {
+                "water_balance_residual_l": water_residual,
+                "ion_balance_residual_g": ion_residuals,
+                "unknown_action_ids": unknown,
+                "substeps": substeps,
+                "overflow_l": overflow_l,
+                "power_balance_residual_max_w": power_residual_max_w,
+            },
+            "rootzone": rootzone_info if substeps == 1 else {
+                "daily_dli_mol_m2": state.daily_dli_mol_m2,
+                "biomass_kg_m2": state.biomass_kg_m2,
+                "lai": state.lai,
+                "gdd_c_days": state.gdd_c_days,
+            },
+            "energy_metrics": {
+                "pv_self_consumption_ratio": (
+                    totals["pv_self_consumption_kwh"] / totals["pv_kwh"]
+                    if totals["pv_kwh"] > 0 else None
+                ),
+                "operational_emissions_boundary": "grid_import_only",
+                "grid_data_available": grid is not None,
+                "grid_carbon_kg_per_kwh": grid.carbon_kg_per_kwh if grid else None,
+                "grid_tariff_per_kwh": grid.tariff_per_kwh if grid else None,
+            },
+            "faults": {
+                "degraded_devices": {key: value for key, value in self._effect_scale.items() if value < 1.0},
+                "removed_devices": sorted(key for key, available in self._availability_override.items() if not available),
+                "sensor": {key: dict(value) for key, value in self._sensor_faults.items()},
+            },
+            "physical_effects": {
+                key: getattr(state, key) - value for key, value in state_before.items()
+            },
+        }
+        self.trace.append({
+            "episode_step": self.step_count,
+            "state": state.as_evaluation_dict(),
+            "observation": {
+                "values": dict(observation.values),
+                "valid_mask": dict(observation.valid_mask),
+                "age_seconds": dict(observation.age_seconds),
+            },
+            **copy.deepcopy(info),
+        })
+        return StepResult(observation, terminated, truncated, info)
+
+    def evaluation_trace(self):
+        """Return a copy of truth-bearing trace; do not pass it to a controller."""
+        return copy.deepcopy(self.trace)
+
+    @staticmethod
+    def _equipment_load_w(
+        outputs: Mapping[str, float], equipment: Mapping[str, EquipmentConfig], interval_seconds: float
+    ) -> float:
+        load_w = 0.0
+        for equipment_id, item in equipment.items():
+            output = outputs[equipment_id]
+            if item.unit == "min":
+                load_w += item.power_at(output)
+            elif interval_seconds > 0:
+                load_w += item.energy_wh_per_unit * item.max_level * output * 3600.0 / interval_seconds
+        return load_w
+
+    def _advance_actuators(self, equipment: Mapping[str, EquipmentConfig], dt_seconds: float) -> Dict[str, float]:
+        state = self._require_state()
+        outputs = {}
+        for equipment_id, item in equipment.items():
+            command = self._command_fraction[equipment_id]
+            if command != self._pending_fraction[equipment_id]:
+                self._pending_fraction[equipment_id] = command
+                self._pending_seconds[equipment_id] = item.dead_time_seconds
+            if self._pending_seconds[equipment_id] <= 0:
+                self._delayed_fraction[equipment_id] = self._pending_fraction[equipment_id]
+            else:
+                self._pending_seconds[equipment_id] = max(0.0, self._pending_seconds[equipment_id] - dt_seconds)
+            target = self._delayed_fraction[equipment_id] if item.available else 0.0
+            current = state.actuator_output[equipment_id]
+            result = target + (current - target) * math.exp(-dt_seconds / item.actuator_tau_seconds)
+            if item.actuator_ramp_per_second is not None:
+                max_delta = item.actuator_ramp_per_second * dt_seconds
+                result = min(current + max_delta, max(current - max_delta, result))
+            state.actuator_output[equipment_id] = min(1.0, max(0.0, result))
+            if result >= 0.5:
+                state.actuator_on_seconds[equipment_id] += dt_seconds
+                state.actuator_off_seconds[equipment_id] = 0.0
+            else:
+                state.actuator_off_seconds[equipment_id] += dt_seconds
+                state.actuator_on_seconds[equipment_id] = 0.0
+            outputs[equipment_id] = state.actuator_output[equipment_id]
+        return outputs
+
+    def _advance_physics(
+        self,
+        weather: WeatherPoint,
+        outputs: Mapping[str, float],
+        equipment: Mapping[str, EquipmentConfig],
+        dt_seconds: float,
+    ) -> None:
+        state = self._require_state()
+        dt_hours = dt_seconds / 3600.0
+        c_air = self.config.thermal_capacity_air_j_k
+        c_water = self.config.effective_water_heat_capacity_j_k
+
+        air_exchange_per_hour = sum(
+            item.effects_per_hour_at_full_output.get("air_exchange_per_hour", 0.0) * outputs[equipment_id]
+            for equipment_id, item in equipment.items()
+        )
+        ventilation_ua = c_air * air_exchange_per_hour / 3600.0
+        air_ua = self.config.envelope_ua_w_k + ventilation_ua
+        air_source_w = self.config.air_solar_gain_m2 * weather.solar_w_m2
+        if air_ua > 0:
+            air_equilibrium = weather.outdoor_temperature_c + air_source_w / air_ua
+            state.air_temperature_c = air_equilibrium + (
+                state.air_temperature_c - air_equilibrium
+            ) * math.exp(-air_ua * dt_seconds / c_air)
+        else:
+            state.air_temperature_c += air_source_w * dt_seconds / c_air
+
+        water_ua = self.config.water_air_ua_w_k
+        water_source_w = self.config.water_solar_gain_w
+        for equipment_id, item in equipment.items():
+            output = outputs[equipment_id]
+            effects = item.effects_per_hour_at_full_output
+            water_source_w += effects.get("water_heat_delta_c_per_hour", 0.0) * output * c_water / 3600.0
+            exchange_per_hour = effects.get("water_exchange_per_hour", 0.0)
+            exchange_ua = exchange_per_hour * output * c_water / 3600.0
+            water_ua += exchange_ua
+            water_source_w += exchange_ua * weather.outdoor_temperature_c
+        if water_ua > 0:
+            water_equilibrium = (
+                self.config.water_air_ua_w_k * state.air_temperature_c + water_source_w
+            ) / water_ua
+            state.water_temperature_c = water_equilibrium + (
+                state.water_temperature_c - water_equilibrium
+            ) * math.exp(-water_ua * dt_seconds / c_water)
+        else:
+            state.water_temperature_c += water_source_w * dt_seconds / c_water
+
+        dflow = -self.config.flow_decay_per_hour * (state.flow_ratio - self.config.flow_floor_ratio) * dt_hours
+        dflow += sum(item.effects_per_hour_at_full_output.get("flow_delta_per_hour", 0.0) * outputs[equipment_id] * dt_hours
+                     for equipment_id, item in equipment.items())
+        state.flow_ratio = min(self.config.flow_max_ratio, max(0.0, state.flow_ratio + dflow))
+
+    def _observe(self, weather: WeatherPoint) -> Observation:
+        state = self._require_state()
+        pressure = self.config.air_pressure_kpa
+        vapor_pressure = state.air_humidity_ratio_kg_kg * pressure / (0.622 + state.air_humidity_ratio_kg_kg)
+        sat_air = 0.6108 * math.exp(17.27 * state.air_temperature_c / (state.air_temperature_c + 237.3))
+        sat_canopy = 0.6108 * math.exp(17.27 * state.canopy_temperature_c / (state.canopy_temperature_c + 237.3))
+        rh = min(100.0, max(0.0, 100.0 * vapor_pressure / max(sat_air, 1e-9)))
+        ec_temp_factor = 1.0 + self.config.reservoir.ec_temperature_coefficient_per_c * (state.water_temperature_c - 25.0)
+        truth = {
+            "air_temperature": state.air_temperature_c,
+            "water_temperature": state.water_temperature_c,
+            "reservoir_volume_l": state.reservoir_volume_l,
+            "flow_ratio": state.flow_ratio,
+            "RH": rh,
+            "canopy_temperature": state.canopy_temperature_c,
+            "VPD": max(0.0, sat_canopy - vapor_pressure),
+            "DO": state.dissolved_oxygen_mg_l,
+            "pH": state.ph,
+            "EC": max(0.0, state.ec25_mS_cm * ec_temp_factor),
+            "DLI": state.daily_dli_mol_m2,
+            "battery_soc": state.battery_soc,
+            "battery_temperature": state.battery_temperature_c,
+            "turbidity": state.auxiliary_sensors.get("turbidity", 0.0),
+        }
+        values: Dict[str, float] = {}
+        valid: Dict[str, bool] = {}
+        ages: Dict[str, float] = {}
+        uncertainty: Dict[str, float] = {}
+        source: Dict[str, str] = {}
+        for name, actual in truth.items():
+            noise_sd = float(self.config.sensor_noise_sd.get(name, 0.0))
+            dropout_p = float(self.config.sensor_dropout_probability.get(name, 0.0))
+            fault = self._sensor_faults.get(name)
+            kind = fault.get("kind") if fault else None
+            missing = kind == "dropout" or self.rng.random() < dropout_p
+            if missing:
+                valid[name] = False
+                self._observation_age[name] = self._observation_age.get(name, 0.0) + self.config.decision_interval_minutes * 60
+                if name in self._last_observation:
+                    values[name] = self._last_observation[name]
+                ages[name] = self._observation_age[name]
+            else:
+                if kind == "stuck" and name in self._last_observation:
+                    reading = self._last_observation[name]
+                else:
+                    reading = actual + float(self.config.sensor_bias.get(name, 0.0))
+                if kind == "drift":
+                    elapsed_h = (state.time_seconds - float(fault["start_time_seconds"])) / 3600.0
+                    reading += float(fault["value"]) * elapsed_h
+                elif kind == "spike":
+                    reading += float(fault["value"])
+                if noise_sd:
+                    reading += self.rng.gauss(0.0, noise_sd)
+                values[name] = reading
+                valid[name] = True
+                ages[name] = 0.0
+                self._observation_age[name] = 0.0
+                self._last_observation[name] = reading
+            uncertainty[name] = noise_sd
+            source[name] = f"sensor_fault:{kind}" if kind else (
+                "assumed_proxy"
+                if name == "turbidity"
+                or (name == "pH" and self.config.reservoir.ph_buffer_capacity_meq_l_per_ph is None)
+                or (name == "EC" and not self.config.reservoir.ion_ec_factor_mS_cm_per_g_l)
+                else "simulated_sensor"
+            )
+        return Observation(values, valid, ages, uncertainty, source)
+
+    def _require_state(self) -> PhysicalState:
+        if self.state is None:
+            raise RuntimeError("call reset() before observing or stepping the environment")
+        return self.state

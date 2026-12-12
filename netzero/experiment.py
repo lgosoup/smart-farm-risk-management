@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import statistics
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence
 
@@ -21,8 +22,97 @@ from .facility import available_facilities, load_facility, simulator_truth
 from .fuzzy import get_crop_model
 from .grid import load_grid
 from .simulator import VirtualFarm, available_climates, load_climate
+from hydroponic_env import ControllerRunInfo, CropConfig, NetZeroAdapter, ParameterValue
+from hydroponic_env.controller_adapters import (
+    HydroponicEnvironmentContractAdapter,
+    LegacyControllerAdapter,
+    VirtualFarmContractAdapter,
+    forecast_bundle_at,
+    legacy_observation_values,
+    make_decision_context,
+)
+from hydroponic_env.config import config_to_dict
+from hydroponic_env.metrics import paired_seed_differences, summarize_samples
+from hydroponic_env.scenarios import ScenarioEvent, WeatherGridScenario, build_climate_scenario
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
+
+
+class _IssuedWeatherView:
+    """Controller-facing weather forecast restricted to records issued now."""
+
+    def __init__(
+        self, scenario: WeatherGridScenario, step: int, solar_peak_w_m2: float,
+        decision_interval_minutes: int = 15,
+    ):
+        self.step = step
+        self.current = scenario.weather_at(step)
+        self.solar_peak_w_m2 = solar_peak_w_m2
+        self.steps_per_hour = 60 // decision_interval_minutes
+        self.forecasts = {
+            row.valid_at_step: row.weather
+            for row in scenario.forecasts
+            if row.issued_at_step == step
+        }
+
+    def _at_hour(self, hour: int):
+        target_step = int(hour) * self.steps_per_hour
+        if target_step <= self.step:
+            return self.current
+        return self.forecasts.get(target_step, self.current)
+
+    def outdoor_temp(self, hour: int) -> float:
+        return self._at_hour(hour).outdoor_temperature_c
+
+    def sun(self, hour: int) -> float:
+        if self.solar_peak_w_m2 <= 0:
+            return 0.0
+        return min(1.0, self._at_hour(hour).solar_w_m2 / self.solar_peak_w_m2)
+
+
+class _IssuedGridView:
+    """Controller-facing tariff/carbon data restricted to forecasts issued now."""
+
+    def __init__(self, scenario: WeatherGridScenario, step: int, decision_interval_minutes: int = 15):
+        self.step = step
+        self.current = scenario.grid_at(step)
+        self.steps_per_hour = 60 // decision_interval_minutes
+        self.forecasts = {
+            row.valid_at_step: row.grid
+            for row in scenario.forecasts
+            if row.issued_at_step == step and row.grid is not None
+        }
+
+    def _at_hour(self, hour: int):
+        target_step = int(hour) * self.steps_per_hour
+        if target_step <= self.step or self.current is None:
+            return self.current
+        return self.forecasts.get(target_step, self.current)
+
+    def ef(self, hour: int) -> float:
+        point = self._at_hour(hour)
+        return point.carbon_kg_per_kwh if point else 0.0
+
+    def price_at(self, hour: int) -> float:
+        point = self._at_hour(hour)
+        return point.tariff_per_kwh if point else 0.0
+
+    @property
+    def ef_mean(self) -> float:
+        base_hour = self.step // self.steps_per_hour
+        return sum(self.ef(base_hour + offset) for offset in range(24)) / 24.0
+
+    @property
+    def price_mean(self) -> float:
+        base_hour = self.step // self.steps_per_hour
+        return sum(self.price_at(base_hour + offset) for offset in range(24)) / 24.0
+
+    def weighted_cost_factor(self, hour: int, w_carbon: float = 0.5, w_price: float = 0.5) -> float:
+        ef_mean = self.ef_mean
+        price_mean = self.price_mean
+        ef_factor = self.ef(hour) / ef_mean if ef_mean > 0 else 1.0
+        price_factor = self.price_at(hour) / price_mean if price_mean > 0 else 1.0
+        return w_carbon * ef_factor + w_price * price_factor
 
 
 @dataclass
@@ -57,6 +147,9 @@ class EpisodeResult:
     series: Dict[str, List[float]] = field(default_factory=dict)
     learned_coefficients: Optional[Dict[str, Dict[str, float]]] = None
     runtime_sec: float = 0.0
+    environment: str = "legacy"
+    episode_config: Optional[Dict[str, object]] = None
+    environment_trace: Optional[List[Dict[str, object]]] = None
 
     def to_dict(self, with_series: bool = True) -> Dict[str, object]:
         d = {
@@ -70,9 +163,12 @@ class EpisodeResult:
             "metrics": self.metrics,
             "learned_coefficients": self.learned_coefficients,
             "runtime_sec": round(self.runtime_sec, 2),
+            "environment": self.environment,
+            "episode_config": self.episode_config,
         }
         if with_series:
             d["series"] = self.series
+            d["environment_trace"] = self.environment_trace
         return d
 
 
@@ -120,6 +216,35 @@ def run_episode(
     ctrl = make_controller(controller_label, facility, crop_model, weights)
 
     steps = days * 24
+    scenario = build_climate_scenario(
+        clim,
+        grid=grid_p,
+        days=days,
+        decision_interval_minutes=60,
+        solar_peak_w_m2=1.0,
+        site_id=facility.facility_id,
+        season=climate,
+        forecast_lead_steps=0,
+        forecast_horizon_steps=24,
+    )
+    env_adapter = VirtualFarmContractAdapter(farm, facility, decision_interval_seconds=3600)
+    controller_adapter = LegacyControllerAdapter(
+        ctrl,
+        context_factory=lambda context: Context(
+            t=int(context.decision_id.rsplit(":step-", 1)[1]),
+            climate=_IssuedWeatherView(scenario, int(context.decision_id.rsplit(":step-", 1)[1]), 1.0, 60),
+            grid=_IssuedGridView(scenario, int(context.decision_id.rsplit(":step-", 1)[1]), 60),
+        ),
+    )
+    controller_adapter.reset(ControllerRunInfo(
+        run_id=f"{facility.facility_id}:{seed}:legacy",
+        facility_id=facility.facility_id,
+        crop_id=crop_model.crop,
+        decision_interval_seconds=3600,
+    ))
+    observation_frame = env_adapter.reset(
+        decision_id="legacy:step-0", timestamp=scenario.weather_at(0).timestamp
+    )
     s: Dict[str, List[float]] = {k: [] for k in [
         "hour", "outdoor", "water_temperature", "EC", "flow_ratio", "turbidity", "pH",
         "risk", "energy_wh", "carbon_kg", "cost_krw", "ef", "pred_error_wt",
@@ -137,15 +262,23 @@ def run_episode(
                 farm.degrade_device(ev.device, ev.factor)
             elif ev.type == "remove":
                 farm.remove_device(ev.device)
-                ctrl.set_facility(farm.facility)
+                env_adapter.set_facility(farm.facility)
+                controller_adapter.set_facility(farm.facility)
 
-        ctx = Context(t=t, climate=clim, grid=grid_p)
-        obs = farm.observe()
-        u, info = ctrl.decide(obs, ctx)
-        used = farm.step(u)
+        context = make_decision_context(
+            observation=observation_frame,
+            capabilities=env_adapter.capabilities,
+            forecasts=forecast_bundle_at(scenario, t),
+            facility_id=facility.facility_id,
+            decision_interval_seconds=3600,
+        )
+        decision = controller_adapter.decide(context)
+        transition = env_adapter.step(decision, context)
+        used = transition.native_result
+        u = transition.applied_commands
+        info = controller_adapter.last_info
         true_next = farm.state
-        obs_next = farm.observe()
-        ctrl.observe(obs, u, ctx, obs_next)
+        controller_adapter.observe(transition.feedback)
 
         pred = info.get("pred_next") if isinstance(info, dict) else None
         if isinstance(pred, dict):
@@ -168,7 +301,7 @@ def run_episode(
         nutrient += float(used.get("nutrient_ml", 0.0))
 
         s["hour"].append(t)
-        s["outdoor"].append(round(clim.outdoor_temp(t), 3))
+        s["outdoor"].append(round(scenario.weather_at(t).outdoor_temperature_c, 3))
         for k in ["water_temperature", "EC", "flow_ratio", "turbidity", "pH"]:
             s[k].append(round(true_next[k], 4))
         s["risk"].append(round(ev_true.risk_score, 3))
@@ -177,6 +310,14 @@ def run_episode(
         s["cost_krw"].append(round(k_krw, 3))
         s["ef"].append(grid_p.ef(hour))
         s["controls"].append({k: float(v) for k, v in u.items()})  # type: ignore[union-attr]
+        observation_frame = transition.feedback.next_observation
+        if t + 1 < steps:
+            # Legacy VirtualFarm historically sampled once for observe(next)
+            # and again at the next loop head; preserve its shared RNG sequence.
+            observation_frame = env_adapter.observe(
+                decision_id=f"legacy:step-{t + 1}",
+                timestamp=scenario.weather_at(t + 1).timestamp,
+            )
 
     n = float(steps)
     metrics: Dict[str, Optional[float]] = {
@@ -208,6 +349,285 @@ def run_episode(
     )
 
 
+def run_physical_episode(
+    facility_name: str,
+    controller_label: str,
+    *,
+    crop: str = "basil",
+    climate: str = "summer_south",
+    grid: str = "kr_stylized",
+    days: int = 1,
+    seed: int = 0,
+    scenario_events: Sequence[ScenarioEvent] = (),
+    physics_step_minutes: int = 5,
+    solar_peak_w_m2: float = 800.0,
+    with_trace: bool = True,
+) -> EpisodeResult:
+    """Run a controller against the new substepped physical environment.
+
+    Legacy device profiles supply ratings/priors. Reservoir, crop kinetics, and
+    thermal defaults without measured values remain marked as assumptions.
+    """
+    t0 = time.time()
+    facility = load_facility(facility_name)
+    crop_model = get_crop_model(crop)
+    clim = load_climate(climate, seed=seed)
+    grid_profile = load_grid(grid)
+    step_minutes = 15
+    steps_per_hour = 60 // step_minutes
+    crop_targets = dict(crop_model.optimal_ranges)
+    crop_config = CropConfig(
+        crop_id=crop_model.crop,
+        cultivar=crop_model.crop,
+        growth_stage="unspecified",
+        target_ranges=crop_targets,
+        parameters={
+            "rue_g_per_mj": ParameterValue(2.5, "g/MJ", "assumed", "MVP crop-growth default"),
+            "specific_leaf_area_m2_per_kg": ParameterValue(20.0, "m2/kg", "assumed", "MVP crop-growth default"),
+        },
+    )
+    base_config = NetZeroAdapter(
+        facility,
+        decision_interval_minutes=step_minutes,
+        physics_step_minutes=physics_step_minutes,
+    ).config
+    config = replace(
+        base_config,
+        crop=crop_config,
+        initial_water_temperature_c=crop_model.targets["water_temperature"],
+        initial_auxiliary_sensors={
+            "pH": crop_model.targets["pH"],
+            "EC": crop_model.targets["EC"],
+            "turbidity": 0.5,
+        },
+    )
+    scenario = build_climate_scenario(
+        clim,
+        grid=grid_profile,
+        days=days,
+        decision_interval_minutes=step_minutes,
+        solar_peak_w_m2=solar_peak_w_m2,
+        site_id=facility.facility_id,
+        season=climate,
+        events=scenario_events,
+    )
+    config = replace(config, grid_profile=scenario.grid)
+    adapter = NetZeroAdapter(
+        facility,
+        decision_interval_minutes=step_minutes,
+        physics_step_minutes=physics_step_minutes,
+        environment_config=config,
+    )
+    controller = make_controller(controller_label, adapter.facility, crop_model)
+    environment_adapter = HydroponicEnvironmentContractAdapter(adapter)
+    controller_adapter = LegacyControllerAdapter(
+        controller,
+        context_factory=lambda decision_context: Context(
+            t=current_step // steps_per_hour,
+            climate=_IssuedWeatherView(scenario, current_step, solar_peak_w_m2, step_minutes),
+            grid=_IssuedGridView(scenario, current_step, step_minutes),
+        ),
+    )
+    controller_adapter.reset(ControllerRunInfo(
+        run_id=f"{facility.facility_id}:{seed}:physical",
+        facility_id=facility.facility_id,
+        crop_id=crop_model.crop,
+        decision_interval_seconds=step_minutes * 60,
+    ))
+    total_steps = len(scenario.weather)
+    observation_frame = environment_adapter.reset(
+        seed=seed,
+        decision_id="physical:step-0",
+        timestamp=scenario.weather_at(0).timestamp,
+        weather=scenario.weather_at(0),
+    )
+    samples = {key: [] for key in (
+        "step", "hour", "outdoor", "water_temperature", "air_temperature", "RH", "VPD",
+        "DO", "EC", "pH", "flow_ratio", "biomass_proxy", "LAI", "DLI", "risk",
+        "energy_wh", "grid_import_kwh", "carbon_kg", "cost", "unmet_load_kwh",
+    )}
+    control_trace: List[Dict[str, object]] = []
+    in_range = alert = danger = 0
+    totals = {key: 0.0 for key in (
+        "device_load_kwh", "total_load_kwh", "grid_import_kwh", "grid_export_kwh", "pv_kwh",
+        "pv_self_consumption_kwh", "carbon_kg", "cost", "unmet_load_kwh", "water_in_l",
+        "water_out_l", "battery_throughput_kwh",
+    )}
+    risk_values: List[float] = []
+    trace: List[Dict[str, object]] = []
+    max_power_residual_w = 0.0
+    max_water_residual_l = 0.0
+    applied: set[int] = set()
+
+    for step in range(total_steps):
+        active_events = scenario.events_at(step)
+        for event_index, event in enumerate(scenario.events):
+            if step == event.step and event_index not in applied:
+                if event.kind == "degrade_device":
+                    adapter.environment.degrade_device(event.target, event.value)
+                elif event.kind == "remove_device":
+                    adapter.environment.remove_device(event.target)
+                    controller.set_facility(adapter.facility.without(event.target))
+                elif event.kind.startswith("sensor_"):
+                    adapter.environment.set_sensor_fault(event.target, event.kind.removeprefix("sensor_"), event.value)
+                applied.add(event_index)
+        environment_adapter.refresh_capabilities()
+        active_sensor_faults = {
+            event.target for event in active_events if event.kind.startswith("sensor_")
+        }
+        for sensor_id in list(adapter.environment._sensor_faults):
+            if sensor_id not in active_sensor_faults:
+                adapter.environment.clear_sensor_fault(sensor_id)
+
+        base_grid = scenario.grid_at(step)
+        if base_grid is None:
+            base_grid = GridPoint(scenario.weather_at(step).timestamp or f"step-{step}", 0.0, 0.0)
+        if any(event.kind == "grid_outage" for event in active_events):
+            step_grid = replace(base_grid, availability_fraction=0.0)
+        else:
+            step_grid = base_grid
+        water_limits = [event.value for event in active_events if event.kind == "water_restriction"]
+        water_limit = min(water_limits) if water_limits else None
+
+        current_step = step
+        context = make_decision_context(
+            observation=observation_frame,
+            capabilities=environment_adapter.capabilities,
+            forecasts=forecast_bundle_at(scenario, step),
+            facility_id=facility.facility_id,
+            decision_interval_seconds=step_minutes * 60,
+        )
+        decision = controller_adapter.decide(context)
+        transition = environment_adapter.step(
+            decision,
+            context,
+            weather=scenario.weather_at(step),
+            grid_point=step_grid,
+            water_available_l_per_hour=water_limit,
+        )
+        controller_adapter.observe(transition.feedback)
+        native_result: StepResult = transition.native_result
+        next_observation = native_result.observation.as_dict()
+        control = transition.applied_commands
+        decision_info = controller_adapter.last_info
+
+        state = adapter.environment.state
+        crop_state = {
+            "water_temperature": state.water_temperature_c,
+            "pH": state.ph,
+            "EC": state.ec25_mS_cm,
+            "flow_ratio": state.flow_ratio,
+            "turbidity": state.auxiliary_sensors.get("turbidity", 0.0),
+        }
+        evaluation = crop_model.evaluate(crop_state)
+        in_range += int(crop_model.in_optimal_range(evaluation))
+        alert += int(evaluation.is_alert)
+        danger += int(bool(crop_model.danger_vars(evaluation)))
+        risk_values.append(evaluation.risk_score)
+
+        resources = native_result.info["resources"]
+        for key in totals:
+            totals[key] += float(resources.get(key, 0.0))
+        diagnostics = native_result.info["diagnostics"]
+        max_power_residual_w = max(max_power_residual_w, float(diagnostics["power_balance_residual_max_w"]))
+        max_water_residual_l = max(max_water_residual_l, abs(float(diagnostics["water_balance_residual_l"])))
+        samples["step"].append(step)
+        samples["hour"].append(round(step / steps_per_hour, 3))
+        samples["outdoor"].append(scenario.weather_at(step).outdoor_temperature_c)
+        samples["water_temperature"].append(state.water_temperature_c)
+        samples["air_temperature"].append(state.air_temperature_c)
+        samples["RH"].append(next_observation.get("RH", 0.0))
+        samples["VPD"].append(next_observation.get("VPD", 0.0))
+        samples["DO"].append(state.dissolved_oxygen_mg_l)
+        samples["EC"].append(state.ec25_mS_cm)
+        samples["pH"].append(state.ph)
+        samples["flow_ratio"].append(state.flow_ratio)
+        samples["biomass_proxy"].append(state.biomass_kg_m2)
+        samples["LAI"].append(state.lai)
+        samples["DLI"].append(state.daily_dli_mol_m2)
+        samples["risk"].append(evaluation.risk_score)
+        samples["energy_wh"].append(float(resources.get("energy_wh", 0.0)))
+        samples["grid_import_kwh"].append(float(resources.get("grid_import_kwh", 0.0)))
+        samples["carbon_kg"].append(float(resources.get("carbon_kg", 0.0)))
+        samples["cost"].append(float(resources.get("cost", 0.0)))
+        samples["unmet_load_kwh"].append(float(resources.get("unmet_load_kwh", 0.0)))
+        control_trace.append({
+            "step": step,
+            "requested": dict(control),
+            "controller_info": decision_info,
+            "observation": dict(legacy_observation_values(observation_frame)),
+            "events": [event.kind for event in active_events],
+        })
+        if with_trace:
+            trace_row = adapter.environment.evaluation_trace()[-1]
+            trace_row["exogenous"] = {
+                "weather": vars(scenario.weather_at(step)),
+                "grid": vars(step_grid),
+                "events": [vars(event) for event in active_events],
+            }
+            trace.append(trace_row)
+        observation_frame = transition.feedback.next_observation
+
+    n = max(total_steps, 1)
+    metrics: Dict[str, Optional[float]] = {
+        "in_range_rate": in_range / n,
+        "alert_rate": alert / n,
+        "danger_hours": danger * step_minutes / 60.0,
+        "mean_risk": statistics.fmean(risk_values) if risk_values else 0.0,
+        "energy_kwh": totals["device_load_kwh"],
+        "total_load_kwh": totals["total_load_kwh"],
+        "grid_import_kwh": totals["grid_import_kwh"],
+        "grid_export_kwh": totals["grid_export_kwh"],
+        "pv_kwh": totals["pv_kwh"],
+        "pv_self_consumption_kwh": totals["pv_self_consumption_kwh"],
+        "carbon_kg": totals["carbon_kg"],
+        "cost_krw": totals["cost"],
+        "unmet_load_kwh": totals["unmet_load_kwh"],
+        "water_in_l": totals["water_in_l"],
+        "water_out_l": totals["water_out_l"],
+        "battery_throughput_kwh": totals["battery_throughput_kwh"],
+        "carbon_intensity_kg_per_kwh": (
+            totals["carbon_kg"] / totals["grid_import_kwh"] if totals["grid_import_kwh"] > 0 else None
+        ),
+        "max_power_balance_residual_w": max_power_residual_w,
+        "max_water_balance_residual_l": max_water_residual_l,
+    }
+    return EpisodeResult(
+        facility=facility_name,
+        controller=controller.label,
+        controller_name=CONTROLLER_LABELS.get(controller.label, controller.name),
+        crop=crop,
+        climate=climate,
+        days=days,
+        seed=seed,
+        metrics=metrics,
+        series=samples,  # type: ignore[arg-type]
+        learned_coefficients=(controller.model.coefficients()
+                              if controller.model is not None and controller.model.learn else None),
+        runtime_sec=time.time() - t0,
+        environment="hydroponic_physical",
+        episode_config={
+            "scenario_id": scenario.scenario_id,
+            "site_id": scenario.site_id,
+            "season": scenario.season,
+            "seed": seed,
+            "decision_interval_minutes": step_minutes,
+            "physics_step_minutes": physics_step_minutes,
+            "parameter_quality": "adapter defaults and legacy priors are assumed unless explicitly configured",
+            "config": config_to_dict(config),
+            "weather_timeline": [vars(point) for point in scenario.weather],
+            "forecast_records": [
+                {"issued_at_step": row.issued_at_step, "valid_at_step": row.valid_at_step,
+                 "issued_at": row.issued_at, "valid_time": row.valid_time,
+                 "weather": vars(row.weather), "grid": vars(row.grid) if row.grid else None}
+                for row in scenario.forecasts
+            ],
+            "events": [vars(event) for event in scenario.events],
+        },
+        environment_trace=trace if with_trace else None,
+    )
+
+
 def compare(
     facilities: Sequence[str],
     controllers: Sequence[str] = DEFAULT_CONTROLLERS,
@@ -220,16 +640,93 @@ def compare(
     return out
 
 
+def compare_physical(
+    facilities: Sequence[str],
+    controllers: Sequence[str],
+    *,
+    replicates: int = 1,
+    seed: int = 0,
+    **kwargs,
+) -> List[EpisodeResult]:
+    out = []
+    for replicate in range(replicates):
+        run_seed = seed + replicate
+        for facility in facilities:
+            for controller in controllers:
+                out.append(run_physical_episode(
+                    facility, controller, seed=run_seed, **kwargs
+                ))
+    return out
+
+
+def aggregate_physical_results(results: Sequence[EpisodeResult]) -> List[Dict[str, object]]:
+    metric_names = (
+        "in_range_rate", "alert_rate", "danger_hours", "mean_risk", "energy_kwh",
+        "grid_import_kwh", "carbon_kg", "cost_krw", "water_in_l", "unmet_load_kwh",
+    )
+    groups: Dict[tuple[str, str], List[EpisodeResult]] = {}
+    for result in results:
+        groups.setdefault((result.facility, result.controller), []).append(result)
+    out = []
+    for (facility, controller), rows in sorted(groups.items()):
+        metric_stats = {
+            name: summarize_samples([float(row.metrics[name]) for row in rows if row.metrics.get(name) is not None])
+            for name in metric_names
+        }
+        baseline_rows = groups.get((facility, "A"), [])
+        paired = {}
+        if controller != "A" and baseline_rows:
+            left = [{"seed": row.seed, **row.metrics} for row in baseline_rows]
+            right = [{"seed": row.seed, **row.metrics} for row in rows]
+            for name in ("in_range_rate", "energy_kwh", "carbon_kg", "cost_krw"):
+                diffs = paired_seed_differences(left, right, name)
+                paired[name + "_candidate_minus_A"] = summarize_samples(list(diffs.values()))
+        out.append({
+            "facility": facility,
+            "controller": controller,
+            "environment": "hydroponic_physical",
+            "replicates": len(rows),
+            "metrics": metric_stats,
+            "paired_vs_A": paired,
+        })
+    return out
+
+
+def paired_environment_comparison(
+    legacy_results: Sequence[EpisodeResult], physical_results: Sequence[EpisodeResult]
+) -> List[Dict[str, object]]:
+    out = []
+    keys = sorted({(row.facility, row.controller) for row in legacy_results} &
+                  {(row.facility, row.controller) for row in physical_results})
+    metrics = ("in_range_rate", "energy_kwh", "carbon_kg", "cost_krw")
+    for facility, controller in keys:
+        legacy = [row for row in legacy_results if (row.facility, row.controller) == (facility, controller)]
+        physical = [row for row in physical_results if (row.facility, row.controller) == (facility, controller)]
+        left = [{"seed": row.seed, **row.metrics} for row in legacy]
+        right = [{"seed": row.seed, **row.metrics} for row in physical]
+        out.append({
+            "facility": facility,
+            "controller": controller,
+            "paired_seed_differences_physical_minus_legacy": {
+                name: summarize_samples(list(paired_seed_differences(left, right, name).values()))
+                for name in metrics
+            },
+            "interpretation": "Model comparison only; legacy and physical dynamics use different equations and assumed parameters.",
+        })
+    return out
+
+
 def summary_rows(results: Sequence[EpisodeResult]) -> List[Dict[str, object]]:
-    base = {r.facility: r for r in results if r.controller == "A"}
+    base = {(r.facility, r.seed): r for r in results if r.controller == "A"}
     rows = []
     for r in results:
         m = r.metrics
-        b = base.get(r.facility)
+        b = base.get((r.facility, r.seed))
         saving = None
         carbon_red = None
         if b is not None and b.metrics["energy_kwh"]:
             saving = round(100.0 * (b.metrics["energy_kwh"] - m["energy_kwh"]) / b.metrics["energy_kwh"], 1)
+        if b is not None and b.metrics["carbon_kg"]:
             carbon_red = round(100.0 * (b.metrics["carbon_kg"] - m["carbon_kg"]) / b.metrics["carbon_kg"], 1)
         rows.append({
             "facility": r.facility,
@@ -262,6 +759,29 @@ def _print_table(rows: Sequence[Mapping[str, object]]) -> None:
         print("  ".join(str(r[c]).ljust(widths[c]) for c in cols))
 
 
+def _parse_scenario_event(raw: str) -> ScenarioEvent:
+    body, _, when = raw.partition("@")
+    if not when:
+        raise ValueError(f"scenario event requires @step: {raw}")
+    time_parts = when.split(":")
+    step = int(time_parts[0])
+    duration = int(time_parts[1]) if len(time_parts) > 1 else 1
+    parts = body.split(":")
+    kind = parts[0]
+    if kind == "grid_outage":
+        return ScenarioEvent(step, kind, duration_steps=duration)
+    if kind == "water_restriction":
+        return ScenarioEvent(step, kind, value=float(parts[1]), duration_steps=duration)
+    if kind == "degrade":
+        return ScenarioEvent(step, "degrade_device", target=parts[1], value=float(parts[2]))
+    if kind == "remove":
+        return ScenarioEvent(step, "remove_device", target=parts[1])
+    if kind in {"sensor_dropout", "sensor_stuck", "sensor_drift", "sensor_spike"}:
+        value = float(parts[2]) if len(parts) > 2 else 0.0
+        return ScenarioEvent(step, kind, target=parts[1], value=value, duration_steps=duration)
+    raise ValueError(f"unknown scenario event kind: {kind}")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
     ap = argparse.ArgumentParser(description="가상 스마트팜 운전 방식 비교 (흔한 방식 / 학습형 / 탄소 반영)")
     ap.add_argument("--facility", nargs="+", default=available_facilities(), choices=available_facilities())
@@ -272,42 +792,114 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--grid", default="kr_stylized")
     ap.add_argument("--days", type=int, default=7)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--replicates", type=int, default=1, help="run paired seeds starting at --seed")
     ap.add_argument("--event", action="append", default=[], help="degrade:<device>:<factor>@<day> | remove:<device>@<day>")
+    ap.add_argument("--environment", choices=("legacy", "physical", "compare"), default="legacy")
+    ap.add_argument("--scenario-event", action="append", default=[],
+                    help="physical timeline: grid_outage@step[:duration], water_restriction:<L/h>@step[:duration], degrade:<device>:<factor>@step, remove:<device>@step, sensor_<fault>:<id>[:value]@step[:duration]")
+    ap.add_argument("--physics-step-minutes", type=int, default=5, help="physical simulator substep; supports 1, 2, or 5")
+    ap.add_argument("--solar-peak-w-m2", type=float, default=800.0)
     ap.add_argument("--out", default=None, help="result JSON path (default: netzero/results/<timestamp>.json)")
     ap.add_argument("--no-series", action="store_true", help="omit hourly series from the JSON output")
     args = ap.parse_args(argv)
 
     events = [Event.parse(e) for e in args.event]
     try:
+        scenario_events = [_parse_scenario_event(event) for event in args.scenario_event]
+    except (ValueError, IndexError) as e:
+        ap.error(str(e))
+    try:
         codes = [resolve_controller(c) for c in args.controllers]
     except ValueError as e:
         ap.error(str(e))
     if "A" not in codes:
         codes.insert(0, "A")  # savings are measured against the baseline
-    results = compare(
-        args.facility,
-        codes,
-        crop=args.crop,
-        climate=args.climate,
-        grid=args.grid,
-        days=args.days,
-        seed=args.seed,
-        events=events,
-    )
-    rows = summary_rows(results)
-    print(f"crop={args.crop} climate={args.climate} days={args.days} seed={args.seed} events={args.event or '-'}")
+    legacy_results: List[EpisodeResult] = []
+    physical_results: List[EpisodeResult] = []
+    if args.environment in {"legacy", "compare"}:
+        for replicate in range(args.replicates):
+            legacy_results.extend(compare(
+                args.facility,
+                codes,
+                crop=args.crop,
+                climate=args.climate,
+                grid=args.grid,
+                days=args.days,
+                seed=args.seed + replicate,
+                events=events,
+            ))
+    if args.environment in {"physical", "compare"}:
+        legacy_steps_per_day = 24 * (60 // 15)
+        converted_events = [
+            ScenarioEvent(
+                event.day * legacy_steps_per_day,
+                "degrade_device" if event.type == "degrade" else "remove_device",
+                target=event.device,
+                value=event.factor,
+                duration_steps=1,
+            )
+            for event in events
+        ]
+        physical_results = compare_physical(
+            args.facility,
+            codes,
+            replicates=args.replicates,
+            seed=args.seed,
+            crop=args.crop,
+            climate=args.climate,
+            grid=args.grid,
+            days=args.days,
+            scenario_events=tuple(converted_events + scenario_events),
+            physics_step_minutes=args.physics_step_minutes,
+            solar_peak_w_m2=args.solar_peak_w_m2,
+            with_trace=not args.no_series,
+        )
+
+    if args.environment == "legacy":
+        rows: object = summary_rows(legacy_results)
+    elif args.environment == "physical":
+        rows = aggregate_physical_results(physical_results)
+    else:
+        unmatched_scenario_events = bool(scenario_events)
+        rows = {
+            "legacy": summary_rows(legacy_results),
+            "physical": aggregate_physical_results(physical_results),
+            "physical_minus_legacy_paired": (
+                [] if unmatched_scenario_events
+                else paired_environment_comparison(legacy_results, physical_results)
+            ),
+            "comparison_note": (
+                "Scenario events supplied via --scenario-event run only in the physical simulator; these environment differences are descriptive, not paired effects."
+                if unmatched_scenario_events else
+                "Seeds and day-level --event faults are paired; different equations and assumed parameters still prevent interpreting differences as controller gains."
+            ),
+        }
+    print(f"environment={args.environment} crop={args.crop} climate={args.climate} days={args.days} seed={args.seed} replicates={args.replicates}")
     for k in codes:
         print(f"  {CONTROLLER_LABELS[k]}: {CONTROLLER_DESCRIPTIONS[k]}")
-    print("  절감·감축률은 흔한 방식 대비")
+    if args.environment == "legacy":
+        print("  Savings and emissions reductions are relative to the legacy threshold controller.")
+    elif args.environment == "physical":
+        print("  Physical-environment metrics are simulated estimates using configured/assumed parameters.")
+    else:
+        print("  Legacy and physical rows use different transition models; cross-model deltas are descriptive only.")
     print()
-    _print_table(rows)
+    if isinstance(rows, list):
+        _print_table(rows)
+    else:
+        for label, table in rows.items():
+            print(f"\n[{label}]")
+            if isinstance(table, list):
+                _print_table(table)
+            else:
+                print(table)
 
     out = Path(args.out) if args.out else RESULTS_DIR / f"run_{time.strftime('%Y%m%d_%H%M%S')}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "config": vars(args),
         "summary": rows,
-        "episodes": [r.to_dict(with_series=not args.no_series) for r in results],
+        "episodes": [r.to_dict(with_series=not args.no_series) for r in legacy_results + physical_results],
     }
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"\nsaved: {out}")
