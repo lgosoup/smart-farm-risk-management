@@ -1,77 +1,154 @@
 # Net-Zero Smart Farm: Adaptive, Carbon-Aware Control for Hydroponics
 
-Smart farms protect crops from an unstable climate, but they pay for it with electricity: chillers, pumps, fans and nutrient dosing run around the clock, and most of that power still comes from fossil fuels. This project keeps hydroponic crops in their safe range **while using as little energy and carbon as possible**. It learns how each farm actually behaves and schedules its devices for the hours when the grid is cleaner and cheaper.
+Smart farms protect crops from an unstable climate, but they pay for it with electricity: chillers, pumps, fans and nutrient dosing run around the clock, and most of that power still comes from fossil fuels. This project keeps hydroponic crops in their safe range **while using as little energy and carbon as possible**. It learns how each farm actually behaves, picks the cheapest safe device plan every hour, and moves cooling to hours when the grid is cleaner.
 
 > This repository started as a smart-farm **risk management** system (fuzzy-logic risk scoring, alerts, plain-language LLM explanations). The net-zero control in `netzero/` was built on top of it, which is why the repository name and the title differ.
 
-**Results at a glance** (7-day simulation, basil, southern summer weather, compared with conventional threshold control):
+**In one sentence:** *safety first, then the least energy and carbon, learned per farm instead of hand-tuned.*
 
-- **18–42% less electricity**, with a matching **18–43% cut in CO₂ emissions** and **16–43% lower power bills**
-- Crop safe-range time kept at the same level in standard facilities (100%)
-- Works unchanged across a small Arduino rack, a two-chiller greenhouse and a poorly insulated greenhouse: only a device list file changes
+**Results at a glance** (simulation, basil, 7 days, compared with a conventional threshold controller):
+
+- About **20% less electricity** in a small rack and about **40% less** in a greenhouse with an old and a new chiller, with CO₂ falling by about the same share.
+- The crop's safe-range time stays the same (100%) in the standard facilities.
+- Moving load to cleaner hours adds **about 2 percentage points** on top, under an *assumed* hourly grid profile. With a published annual-average grid factor (one value for every hour) this extra gain is zero; it needs real hourly data or on-site solar.
+- The same code runs a small Arduino rack, a two-chiller greenhouse and a leaky greenhouse: only a device list file changes.
+
+These are simulation results with assumed facility parameters, not field measurements.
 
 ## The problem
 
-### 1. Net-zero needs agriculture to change too
-Farming both emits greenhouse gases and suffers from climate change. Heatwaves, irregular rain and new pests make open-field yields less stable every year, so more food will be grown in controlled environments.
+1. **Net-zero needs agriculture to change too.** Heatwaves and irregular weather push more food into controlled environments such as hydroponic smart farms.
+2. **Smart farms protect crops, but run on electricity.** Chillers, pumps, fans and dosing run all day. Electricity becomes the main climate cost of the farm, and it peaks in hot summers, exactly when cooling is needed most.
+3. **Conventional control wastes that energy.** The usual rule is "above X °C, run the chiller for a fixed time". It runs devices longer than needed, cannot tell an efficient chiller from a weak old one, and ignores *when* the power is used.
+4. **Every farm is different.** Insulation, device age and layout change how much each device actually helps, so a hand-tuned controller has to be redesigned for every site.
 
-### 2. Smart farms protect crops, but they run on electricity
-A hydroponic smart farm keeps water temperature, nutrients and oxygen in the crop's safe range whatever the weather is, and it saves land and water. The price is energy: chillers, pumps, fans and nutrient dosing run around the clock, and most of that power still comes from fossil fuels. Electricity becomes the main climate cost and a large operating cost, and it is highest in hot summers, exactly when cooling is needed most.
+So the goal is a controller that **(1) keeps the crop safe first, (2) learns each facility by itself, and (3) among the safe options uses the least energy and carbon.**
 
-### 3. Conventional control wastes that energy
-The common rule is "turn the chiller on when the water is above X °C, for a fixed time". It is simple, but:
-- devices often run longer than needed,
-- it cannot tell an efficient chiller from an old, weak one,
-- it ignores *when* the power is used, although the same kWh emits more CO₂ in the fossil-heavy evening peak than at sunny midday.
+## Architecture
 
-### 4. Every farm is different
-Insulation, device age and layout change how much each device actually helps. A hand-tuned controller has to be redesigned for every site, which makes better control expensive to roll out.
+### Whole system
 
-### 5. What has to be solved
-A controller that
-1. **keeps the crop safe first**,
-2. **learns each facility by itself** instead of being hand-tuned,
-3. among the safe options, **uses the least energy and carbon**, and moves load to cleaner, cheaper hours.
+```mermaid
+flowchart LR
+    subgraph IN["Inputs"]
+        S["Sensors<br/>water temp, pH, EC,<br/>flow, turbidity"]
+        CP["Crop profile<br/>(safe ranges from<br/>Nongsaro + papers)"]
+        FP["Facility profile<br/>(device list by role)"]
+        GP["Grid profile<br/>(CO₂/kWh, price)"]
+        CAM["Camera<br/>(leaf images)"]
+    end
 
-That is what this project builds.
+    subgraph RISK["Risk assessment — fuzzyLogic/"]
+        FZ["Fuzzy engine<br/>28 rules → risk 0–100"]
+    end
 
-## How it works
+    subgraph NZ["Net-zero control — netzero/"]
+        LM["Learned farm model<br/>(RLS)"]
+        OPT["Optimizer<br/>safety first → least<br/>energy/CO₂/cost"]
+    end
 
+    subgraph OPS["Field loop — orchestrator.py"]
+        AP["Alert-time device plan<br/>(fuzzyLogic/control)"]
+        LLM["LLM explanation"]
+        BAN["Daily rule tuning<br/>(bandit)"]
+    end
+
+    subgraph SIM["Evaluation"]
+        VF["Virtual farm<br/>(netzero/simulator.py)"]
+        HE["Physical environment<br/>(hydroponic_env/)"]
+        EXP["Experiments<br/>netzero/experiment.py"]
+    end
+
+    S --> FZ
+    CP --> FZ
+    FZ --> OPT
+    FP --> OPT
+    GP --> OPT
+    LM <--> OPT
+    FZ --> AP --> CMD["Device commands<br/>(Arduino pins)"]
+    OPT --> CMD
+    FZ --> LLM
+    CAM --> BAN --> FZ
+    OPT <-->|"I/O contract v1.0"| VF
+    OPT <-->|"I/O contract v1.0"| HE
+    VF --> EXP
+    HE --> EXP
 ```
-Sensors ─▶ Fuzzy risk assessment ─▶ Alerts & logs
-               │
-               ├─▶ Energy/carbon-optimal device plan (predict → compare → choose) ─▶ Device commands
-               │        ▲
-               │        └── learned farm model (updated after every action)
-               │        └── hourly grid carbon intensity & tariff
-               ├─▶ (on request) LLM explains the decision in plain language
-               └─▶ (daily) small, bounded tuning of the risk rules ◀─ leaf health from camera
-```
 
-1. **Crop safety first.** A fuzzy-logic engine reads water temperature, pH, EC (nutrient concentration), flow and turbidity together and scores the risk from 0 to 100. Only device plans that keep the crop in its safe range are allowed.
-2. **Least energy among safe plans.** For every hour the controller builds candidate device schedules, predicts the water state up to three hours ahead, and picks the plan with the lowest electricity, carbon, nutrient and water use and the fewest on/off cycles.
-3. **Learns each farm.** After every action the system compares predicted and actual results and updates its model (recursive least squares). It discovers facts like "this old chiller is weaker than its spec" and shifts load to the efficient device.
-4. **Shifts load to clean, cheap hours.** With hourly carbon intensity and time-of-use prices, it pre-cools the reservoir before a hot, high-carbon evening so that less power is needed when the grid is dirtiest.
-5. **Plug-and-play facilities.** Devices are described by their *role* ("lowers water temperature", "raises flow"), power rating and rough effect. Adding or removing a device means editing one JSON file, not the code.
+There are two control paths. Both use the same fuzzy risk engine to decide whether the crop is safe.
 
-### Two control paths
-
-The repository contains two device controllers. Both use the same fuzzy risk engine to judge whether the crop is safe.
-
-| Path | Code | Runs | Used by |
+| Path | Code | Runs | Status |
 |---|---|---|---|
-| Alert-time device plan | `fuzzyLogic/control/` | only when the risk level is **Warning or higher**; otherwise the system only monitors | `orchestrator.py`, the hourly loop that drives the real Arduino rack |
-| Continuous energy/carbon-aware control | `netzero/` | **every hour**, whether or not there is an alert | the virtual farm (`netzero/experiment.py`) and `netzero_app.py` |
+| Alert-time device plan | `fuzzyLogic/control/` | only when the risk level is **Warning or higher** | driven by `orchestrator.py`, the hourly loop for the real Arduino rack |
+| Continuous energy/carbon-aware control | `netzero/` | **every hour**, alert or not | evaluated **in simulation only**; not yet connected to `orchestrator.py` |
 
-All results below come from the continuous path (`netzero/`). It is evaluated in simulation and is not yet connected to `orchestrator.py`.
+All energy and carbon results in this README come from the continuous path. Claiming field performance would additionally need command delivery, acknowledgement, actuation, sensor feedback and power metering to be verified on real hardware.
+
+### One control step (every hour)
+
+```mermaid
+sequenceDiagram
+    participant Env as Farm (real or simulated)
+    participant C as Controller
+    participant M as Learned model
+    participant F as Fuzzy engine
+    Env->>C: sensor readings (+ validity), weather & grid forecast issued so far
+    C->>C: list candidate device plans (only devices whose role is needed now)
+    loop each candidate
+        C->>M: predict water state 1–3 h ahead
+        C->>F: risk and safe-range check of the prediction
+        C->>C: cost = energy·CO₂·price + nutrients/water + switching − value of pre-cooling
+    end
+    C->>Env: safest plan first, then the cheapest among the safe ones
+    Env->>C: what actually happened
+    C->>M: update the model with the prediction error (RLS)
+```
+
+## How it works — and why
+
+### 1. Fuzzy risk assessment: "how safe is the crop?"
+- **Principle.** Each sensor value belongs to overlapping sets such as *stable*, *rising*, *warning* with a degree from 0 to 1. Twenty-eight rules (Mamdani inference) combine the five water variables into one risk score from 0 to 100 and a level: Stable / Watch / Caution / Warning / Danger / Emergency.
+- **Why this way.** Crop stress is gradual and comes from combinations ("warm water *and* low flow" is worse than either alone). Hard thresholds jump from fine to alarm at one decimal; fuzzy sets give a smooth score and every result records which rules fired, so a grower can see why.
+- **What it adds.** One readable number that both controllers and the LLM explanation use; spike, trend and slow-recovery checks; suspicious sensor values are flagged instead of trusted.
+
+### 2. Learned farm model: "what will happen if I run this device?"
+- **Principle.** For each water variable the controller keeps a small linear model: next value = current value + heat exchange with outside air + sun + the effect of each device. After every hour it compares prediction with reality and corrects the coefficients with recursive least squares (RLS), a few multiplications per update.
+- **Why this way.** The device's spec sheet says what it *should* do; the farm shows what it *actually* does. Learning from the farm's own data replaces per-site hand tuning. A linear model is enough because one hour of change is small, and its coefficients stay readable (for example, how many °C one minute of a given chiller removes).
+- **What it adds.** It discovers that an old chiller is weaker than its spec and moves load to the efficient one — the main source of the ~40% saving in the two-chiller greenhouse. Water-temperature prediction error roughly halves after the first day (about 0.15 → 0.08 °C), and it re-adapts when a device degrades or is removed.
+
+### 3. Optimizer: "safe first, then cheapest"
+- **Principle.** Every hour the controller lists candidate device plans, predicts 1–3 hours ahead with the learned model, and ranks them in two stages: first by predicted safe-range violation (lexicographic, so energy can never buy away safety), then by a weighted cost of electricity, carbon, price, nutrients, water, switching wear and over-control.
+- **Why this way.** A single weighted sum lets a big enough saving outweigh crop risk; putting safety in a separate first stage removes that trade. Only devices whose *role* is needed right now are varied, which keeps the exhaustive search small.
+- **What it adds.** Devices run only as long as the prediction says they are needed — the source of the ~20% saving even in the small rack, which has a single cooler.
+
+### 4. Carbon-aware scheduling and pre-cooling: "use power when it is cleaner"
+- **Principle.** The same kWh emits more CO₂ in a fossil-heavy evening peak than at sunny midday. The carbon-aware controller weights energy by the hour's carbon intensity and price, and if the model predicts the water will need cooling soon, it may cool the reservoir a little earlier, in a cleaner hour, using the water as a thermal battery (minus what leaks back through the walls).
+- **Why this way.** A nutrient reservoir is a large mass of water that changes temperature slowly, so it can store "cold" for a few hours at no hardware cost.
+- **What it adds.** About +2 percentage points of CO₂ and cost reduction under the assumed Korean hourly profile. With a flat annual-average factor the gain is zero by definition; it grows with real hourly grid data, time-of-use prices or on-site solar.
+
+### 5. Plug-and-play facilities: "describe devices by role"
+- **Principle.** A facility is a JSON list of devices with a *role* (`water_temp_down`, `flow_up`, `ec_up`, ...), power, allowed levels and a rough prior effect. Controllers look for roles, never for device names.
+- **Why this way.** Farms differ mainly in which devices they have. Separating "what the farm has" from "how to control it" lets the same controller run a one-cooler rack and a two-chiller greenhouse.
+- **What it adds.** Adding, removing or replacing a device is a one-file change; the learned model rebuilds for the new list.
+
+### 6. Two simulators behind one interface: "test without a farm"
+- **Virtual farm** (`netzero/simulator.py`): hourly, simple coefficients plus noise; its true parameters are hidden from the controller. Fast and reproducible — the main benchmark.
+- **Physical environment** (`hydroponic_env/`): 15-minute decisions with 1–5-minute physics substeps; separate air, water and canopy temperatures, water and nutrient mass balance, humidity, dissolved oxygen, crop growth proxy, solar, battery and grid. More realistic structure, but every parameter is an assumption until calibrated.
+- **I/O contract v1.0** (`hydroponic_env/contract.py`): every sensor value carries its unit, validity, age and uncertainty; every command has a unit; controllers only see forecasts already issued at decision time and never the simulator's hidden truth. The same controller runs on either simulator, and later on real hardware, without changes.
+- The two simulators use different equations, so results are compared within one simulator, never across them.
+
+### 7. Field-loop helpers (`orchestrator.py`)
+- **LLM explanations** (`llm/`): a local Qwen3-4B explains the current state and the decision in plain language. It only explains; it never changes the risk level.
+- **Daily rule tuning** (`fuzzyLogic/improvement/`): once a day a UCB1 bandit tries one small, bounded change to the risk rules and keeps it if leaf health (camera green index) and alert counts improve.
+- **Crop profiles** (`smartfarm/`, `research/`): safe ranges for each crop are extracted from Korean agricultural documents (Nongsaro) and papers, so a new crop does not need hand-written thresholds.
 
 ## Results
 
-Virtual farm, basil, southern-summer weather, 7 days. Savings are relative to the conventional threshold controller.
+Virtual farm, basil, southern-summer weather, 7 days, assumed hourly Korean grid profile (`kr_stylized`). Savings are relative to the threshold controller.
 
 - **Threshold (baseline):** turns devices on when a sensor crosses a fixed limit, for a fixed time. Common practice today.
-- **Learning:** optimizes every hour with the learned farm model → uses less electricity.
-- **Carbon-aware:** Learning + hourly carbon intensity, tariff and reservoir pre-cooling → uses the same electricity at cleaner, cheaper hours.
+- **Learning:** optimizes every hour with the learned farm model.
+- **Carbon-aware:** Learning + hourly carbon intensity, price and reservoir pre-cooling.
 
 | Scenario | Controller | Safe-range time | Electricity (kWh) | Energy saved | CO₂ reduced | Cost saved |
 |---|---|---|---|---|---|---|
@@ -91,12 +168,11 @@ Virtual farm, basil, southern-summer weather, 7 days. Savings are relative to th
 | | Learning | 100% | 10.3 | 18.4% | 19.6% | 16.2% |
 | | Carbon-aware | 100% | 10.4 | 17.7% | 19.0% | 16.0% |
 
-- **Safe-range time** = share of hours in which water temperature, EC, flow and turbidity were all within the crop's optimal range.
-- **The largest savings come from learning the facility.** In the two-chiller greenhouse the controller found that the old chiller was inefficient and ran the new one instead, saving about 40% of electricity.
-- **Carbon-aware scheduling adds about 2 percentage points** of CO₂ and cost reduction in the mid-size greenhouse. The grid profile used here is a simplified Korean estimate with small hour-to-hour differences; with real hourly data or on-site solar the gain is expected to grow.
-- **Fast adaptation.** Water-temperature prediction error falls from about 0.15 °C on day 1 to about 0.08 °C afterwards.
-- **Recovers from over-concentrated nutrients.** Starting at EC 2.3, the fresh-water valve brings EC back into range within 12 hours.
-- **Next steps.** In the poorly insulated greenhouse the safe-range time is 2–3 points below the baseline, and a sudden chiller failure during a heatwave lowers it to 81.5%. Faster fault detection is the next improvement.
+How to read it:
+- **Safe-range time** = share of hours in which all five water variables (water temperature, pH, EC, flow, turbidity) are at least half inside the crop's fuzzy *stable* set. It is a fuzzy-membership measure, not a guarantee of crop health.
+- **Most of the saving comes from learning the facility** (running devices only as long as needed, and preferring the efficient chiller). Carbon-aware scheduling adds about 2 points on top, and only because the grid profile has hour-to-hour differences.
+- **Where it is weaker.** In the leaky greenhouse safe-range time is 2–3 points below the baseline, and a sudden chiller failure during a heatwave lowers it to 81.5% while the threshold controller, which simply runs everything longer, keeps 100%. Faster fault detection and a fallback when no plan can stay in range are the next steps.
+- **Grid data.** `kr_stylized` is an assumed scenario. The published annual averages `kr_annual_2023` (0.4173 kg/kWh) and `vn_annual_2024` (0.681 kg/kWh) are included; with them CO₂ follows electricity one-to-one and load shifting gains nothing.
 
 ## Features
 
