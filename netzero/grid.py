@@ -14,7 +14,10 @@ class GridProfile:
     grid_id: str
     name: str
     emission_factor: List[float]  # kgCO2e per kWh, 24 hourly values
-    price: List[float]  # KRW per kWh, 24 hourly values
+    price: List[float]  # KRW per kWh, 24 hourly values (all 0 when price_available is False)
+    kind: str = "scenario"  # "annual_constant" (published yearly factor) | "scenario" (assumed hourly shape)
+    source: str = ""
+    price_available: bool = True
 
     def ef(self, hour: int) -> float:
         return float(self.emission_factor[int(hour) % 24])
@@ -32,7 +35,9 @@ class GridProfile:
 
     def weighted_cost_factor(self, hour: int, w_carbon: float = 0.5, w_price: float = 0.5) -> float:
         """Relative cost of 1 kWh at this hour (1.0 = daily average)."""
-        return w_carbon * self.ef(hour) / self.ef_mean + w_price * self.price_at(hour) / self.price_mean
+        ef_factor = self.ef(hour) / self.ef_mean if self.ef_mean > 0 else 1.0
+        price_factor = self.price_at(hour) / self.price_mean if self.price_mean > 0 else 1.0
+        return w_carbon * ef_factor + w_price * price_factor
 
 
 def load_grid(name_or_path: str | Path = "kr_stylized") -> GridProfile:
@@ -41,7 +46,12 @@ def load_grid(name_or_path: str | Path = "kr_stylized") -> GridProfile:
         p = GRID_DIR / f"{name_or_path}.json"
     d = json.loads(p.read_text(encoding="utf-8"))
     ef = [float(x) for x in d["emission_factor_kg_per_kwh"]]
-    price = [float(x) for x in d["price_krw_per_kwh"]]
+    price_available = "price_krw_per_kwh" in d
+    price = [float(x) for x in d["price_krw_per_kwh"]] if price_available else [0.0] * 24
     if len(ef) != 24 or len(price) != 24:
         raise ValueError("grid profile needs 24 hourly values")
-    return GridProfile(str(d.get("grid_id", p.stem)), str(d.get("name", p.stem)), ef, price)
+    return GridProfile(
+        str(d.get("grid_id", p.stem)), str(d.get("name", p.stem)), ef, price,
+        kind=str(d.get("kind", "scenario")), source=str(d.get("source", "")),
+        price_available=price_available,
+    )

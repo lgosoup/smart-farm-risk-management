@@ -252,6 +252,30 @@ def test_grid_profile_values_and_factor():
     cf = [g.weighted_cost_factor(h, 1.0, 0.0) for h in range(24)]
     assert cf.index(max(cf)) in range(17, 22)
     assert cf.index(min(cf)) in range(10, 16)
+    assert g.kind == "scenario" and g.price_available
+
+
+@pytest.mark.parametrize("name, ef", [("kr_annual_2023", 0.4173), ("vn_annual_2024", 0.681)])
+def test_annual_constant_grid_profiles(name, ef):
+    g = load_grid(name)
+    assert g.kind == "annual_constant" and g.source
+    assert all(v == ef for v in g.emission_factor)
+    assert not g.price_available
+    # constant factor and no price: shifting load between hours changes nothing
+    assert all(g.weighted_cost_factor(h) == pytest.approx(1.0) for h in range(24))
+
+
+def test_episode_scope_kpi_and_excluded_cost():
+    r = run_episode("small_rack", "A", days=1, seed=3, grid="vn_annual_2024")
+    m = r.metrics
+    assert m["cost_krw"] is None
+    assert m["co2e_electricity_kg"] == pytest.approx(m["carbon_kg"])
+    assert m["carbon_kg"] == pytest.approx(m["energy_kwh"] * 0.681, rel=1e-3)
+    for key in ("co2e_heating_fuel_kg", "co2e_fertilizer_kg", "co2e_embodied_kg",
+                "kpi_carbon_per_kg_produce", "kpi_renewable_share"):
+        assert m[key] is None and key in m["excluded"]
+    assert m["kpi_nutrient_ml"] == m["nutrient_ml"]
+    assert r.episode_config["grid"]["kind"] == "annual_constant"
 
 
 # ----------------------------------------------------------------------------

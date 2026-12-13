@@ -172,6 +172,39 @@ class EpisodeResult:
         return d
 
 
+def _grid_info(grid_p) -> Dict[str, object]:
+    return {"grid_id": grid_p.grid_id, "kind": grid_p.kind, "source": grid_p.source,
+            "price_available": grid_p.price_available}
+
+
+def _scope_and_kpi(
+    carbon_electricity_kg: float,
+    *,
+    energy_kwh: float,
+    renewable_kwh: Optional[float],
+    total_load_kwh: Optional[float],
+    nutrient_ml: Optional[float],
+    drain_water_l: Optional[float],
+) -> Dict[str, object]:
+    """Scope items and KPIs from 협업/계약.md 1.4. None means "제외" (not modeled)."""
+    out: Dict[str, object] = {
+        "co2e_electricity_kg": round(carbon_electricity_kg, 4),
+        "co2e_heating_fuel_kg": None,
+        "co2e_fertilizer_kg": None,
+        "co2e_embodied_kg": None,
+        "kpi_carbon_per_kg_produce": None,
+        "kpi_energy_kwh_per_kg_produce": None,
+        "kpi_renewable_share": (
+            round(renewable_kwh / total_load_kwh, 4)
+            if renewable_kwh is not None and total_load_kwh else None
+        ),
+        "kpi_nutrient_ml": round(nutrient_ml, 1) if nutrient_ml is not None else None,
+        "kpi_drain_water_l": round(drain_water_l, 3) if drain_water_l is not None else None,
+    }
+    out["excluded"] = [k for k, v in out.items() if v is None]
+    return out
+
+
 def _adaptation_hours(errors: Sequence[float], threshold: float, window: int = 24) -> Optional[int]:
     """First hour after which the rolling mean error stays below threshold for a full window."""
     n = len(errors)
@@ -327,13 +360,17 @@ def run_episode(
         "mean_risk": round(sum(s["risk"]) / n, 3),
         "energy_kwh": round(energy_wh / 1000.0, 4),
         "carbon_kg": round(carbon, 4),
-        "cost_krw": round(cost, 1),
+        "cost_krw": round(cost, 1) if grid_p.price_available else None,
         "carbon_intensity_kg_per_kwh": round(carbon / (energy_wh / 1000.0), 4) if energy_wh > 0 else None,
         "nutrient_ml": round(nutrient, 1),
         "pred_mae_wt_first_day": round(sum(errors[:24]) / max(len(errors[:24]), 1), 4) if errors else None,
         "pred_mae_wt_last_day": round(sum(errors[-24:]) / max(len(errors[-24:]), 1), 4) if errors else None,
         "adaptation_hours": (lambda h: float(h) if h is not None else None)(_adaptation_hours(errors, 0.25)) if errors else None,
     }
+    metrics.update(_scope_and_kpi(  # type: ignore[arg-type]
+        carbon, energy_kwh=energy_wh / 1000.0, renewable_kwh=None, total_load_kwh=None,
+        nutrient_ml=nutrient, drain_water_l=None,
+    ))
     return EpisodeResult(
         facility=facility_name,
         controller=ctrl.label,
@@ -346,6 +383,7 @@ def run_episode(
         series=s,  # type: ignore[arg-type]
         learned_coefficients=ctrl.model.coefficients() if ctrl.model is not None and ctrl.model.learn else None,
         runtime_sec=time.time() - t0,
+        episode_config={"grid": _grid_info(grid_p)},
     )
 
 
@@ -581,7 +619,7 @@ def run_physical_episode(
         "pv_kwh": totals["pv_kwh"],
         "pv_self_consumption_kwh": totals["pv_self_consumption_kwh"],
         "carbon_kg": totals["carbon_kg"],
-        "cost_krw": totals["cost"],
+        "cost_krw": totals["cost"] if grid_profile.price_available else None,
         "unmet_load_kwh": totals["unmet_load_kwh"],
         "water_in_l": totals["water_in_l"],
         "water_out_l": totals["water_out_l"],
@@ -592,6 +630,11 @@ def run_physical_episode(
         "max_power_balance_residual_w": max_power_residual_w,
         "max_water_balance_residual_l": max_water_residual_l,
     }
+    metrics.update(_scope_and_kpi(  # type: ignore[arg-type]
+        totals["carbon_kg"], energy_kwh=totals["device_load_kwh"],
+        renewable_kwh=totals["pv_self_consumption_kwh"], total_load_kwh=totals["total_load_kwh"],
+        nutrient_ml=None, drain_water_l=totals["water_out_l"],
+    ))
     return EpisodeResult(
         facility=facility_name,
         controller=controller.label,
@@ -607,6 +650,7 @@ def run_physical_episode(
         runtime_sec=time.time() - t0,
         environment="hydroponic_physical",
         episode_config={
+            "grid": _grid_info(grid_profile),
             "scenario_id": scenario.scenario_id,
             "site_id": scenario.site_id,
             "season": scenario.season,
