@@ -106,8 +106,9 @@ Virtual farm, basil, southern-summer weather, 7 days. Savings are relative to th
 | Device planning (`netzero/`, `fuzzyLogic/control/`) | Compares combinations of chiller, circulation pump, air pump, vent fan, nutrient pump and fresh-water valve with a 3-hour lookahead. Converts the chosen plan into Arduino pin commands, with a safe chiller sequence (pump and fan on first, off last). |
 | Facility profiles (`netzero/profiles/facilities/`) | Device lists by role, power and effect. Included: small Arduino rack, mid-size greenhouse with two chillers, poorly insulated greenhouse. |
 | Learned dynamics (`netzero/model.py`) | RLS model of heat loss, per-device cooling effect and nutrient change. Re-adapts when a device degrades or is removed. |
-| Grid profile (`netzero/profiles/grid/`) | Hourly CO₂ intensity (kg/kWh) and time-of-use price. Replace one file to use real grid data from any country. |
-| Virtual farm & experiments (`netzero/simulator.py`, `netzero/experiment.py`) | Simulated farm whose true parameters are hidden from the controller. Scenarios: heatwave, device degradation, device removal, crop change. |
+| Grid profiles (`netzero/profiles/grid/`) | Hourly CO₂ intensity (kg/kWh) and optional time-of-use price. `kr_annual_2023` (0.4173) and `vn_annual_2024` (0.681) are published annual averages with no price; `kr_stylized` (default) is an assumed hourly scenario. With an annual constant, shifting load between hours does not change CO₂. |
+| Virtual farm & experiments (`netzero/simulator.py`, `netzero/experiment.py`) | Simulated farm whose true parameters are hidden from the controller. Scenarios: heatwave, device degradation, device removal, crop change. Results report CO₂ by scope (electricity, heating fuel, fertilizer, embodied) and KPIs; items not modeled yet are `null` and listed under `excluded`. |
+| Physical environment (`hydroponic_env/`) | A second, more detailed simulator: 15-minute decisions with 1/2/5-minute physics substeps, separate air/water/canopy temperatures, water and nutrient mass balance, humidity/VPD, dissolved oxygen, crop growth proxy, PV, battery and grid. Its parameters are assumptions. Controllers talk to both simulators through a versioned I/O contract (`hydroponic_env/contract.py`). |
 | Self-tuning rules (`fuzzyLogic/improvement/`) | Once a day a UCB1 bandit tries one small, bounded change to the risk rules and scores it by leaf health and alert counts. |
 | Leaf health (`smartfarm/vision/`) | Green index (ExG) and saturation from camera images, compared with the previous day. |
 | Plain-language explanations (`llm/`) | A local LLM (Qwen3-4B, 4-bit) explains the decision and its reasons. It only explains; it never changes the risk level. Falls back to a simple summary without a GPU. |
@@ -151,12 +152,13 @@ Virtual farm, basil, southern-summer weather, 7 days. Savings are relative to th
 │   ├── grid.py              # hourly carbon intensity and price
 │   ├── experiment.py        # comparison experiments
 │   └── profiles/            # facilities, climate, grid
+├── hydroponic_env/          # physical environment simulator and controller I/O contract
 ├── llm/                     # LLM explanations
 ├── smartfarm/               # crop profiles, leaf image analysis
 ├── research/                # paper search
 ├── tests/                   # automation and dashboard tests
 ├── data/                    # sensor input, current crop, run logs
-└── docs/                    # project notes (Korean)
+└── docs/                    # project notes (Korean) and environment/contract reports
 ```
 
 ## Getting started
@@ -204,9 +206,14 @@ python -m netzero.experiment --facility mid_greenhouse --climate heatwave --even
 
 # switch to strawberry and remove the vent fan on day 2
 python -m netzero.experiment --facility small_rack --crop strawberry --event remove:vent_fan@2
+
+# Vietnam annual grid factor, physical environment, 3 seeds
+python -m netzero.experiment --environment physical --facility small_rack --controllers A C D --grid vn_annual_2024 --days 1 --replicates 3
 ```
 
-Results are saved to `netzero/results/`. To test a new facility, add a device list to `netzero/profiles/facilities/`. Its `simulator_truth` block holds the hidden true parameters that only the virtual farm reads. To use real grid data, replace `netzero/profiles/grid/kr_stylized.json` with your own hourly emission factors and prices.
+`--environment` is `legacy` (default, the hourly virtual farm), `physical` (`hydroponic_env`) or `compare` (both). The two simulators use different equations, so do not compute savings across them.
+
+Results are saved to `netzero/results/`. To test a new facility, add a device list to `netzero/profiles/facilities/`. Its `simulator_truth` block holds the hidden true parameters that only the virtual farm reads. To use other grid data, add a file to `netzero/profiles/grid/` with 24 hourly `emission_factor_kg_per_kwh` values (and `price_krw_per_kwh` if known) and pass its name with `--grid`.
 
 ### Change the crop
 ```bash
@@ -228,7 +235,7 @@ python -m smartfarm.generate_crop_profile --crop 바질 --activate
 
 ### Test
 ```bash
-python -m pytest -q fuzzyLogic/tests smartfarm/tests tests netzero/tests
+python -m pytest -q fuzzyLogic/tests smartfarm/tests tests netzero/tests hydroponic_env/tests
 ```
 
 ## Data files
@@ -240,13 +247,16 @@ python -m pytest -q fuzzyLogic/tests smartfarm/tests tests netzero/tests
 
 Running the system creates risk results (`outputs.json`), device plans (`device_control_outputs.json`), tuning state (`improvement_state.json`) and logs (`history_*.jsonl`, `alerts.jsonl`) in `data/`. These change on every run and are not tracked in git.
 
-## Project notes (Korean)
+## Project notes
 
 | File | Content |
 |---|---|
 | [`docs/전체_방향.md`](docs/전체_방향.md) | Overall direction: goals, background, current system and the long-term roadmap |
 | [`docs/해커톤_계획.md`](docs/해커톤_계획.md) | Hackathon plan: target metrics, problem setting and scope |
 | [`docs/해커톤_작업내역.md`](docs/해커톤_작업내역.md) | Hackathon work log: what was implemented, experiment results and bug fixes |
+| [`docs/hydroponic_environment_report.md`](docs/hydroponic_environment_report.md) | Physical environment: how a step works and what was measured (English) |
+| [`docs/controller_io_contract_plan.md`](docs/controller_io_contract_plan.md), [`report`](docs/controller_io_contract_report.md) | Controller I/O contract v1.0: plan and results (English) |
+| [`docs/hydroponic_greenhouse_environment_global_en.ipynb`](docs/hydroponic_greenhouse_environment_global_en.ipynb) | Physical model design notebook (English) |
 
 ## Glossary
 
@@ -258,7 +268,7 @@ Running the system creates risk results (`outputs.json`), device plans (`device_
 | Safe range | The crop's optimal range for each water variable, taken from the crop profile |
 | RLS (recursive least squares) | An online learning method that updates a linear model a little after every new observation |
 | UCB1 bandit | A simple method for trying options and favoring the ones that worked, while still exploring others |
-| Carbon intensity | CO₂ emitted per kWh of grid electricity (kg/kWh); it changes hour by hour |
+| Carbon intensity | CO₂ emitted per kWh of grid electricity (kg/kWh); in reality it changes hour by hour, but published national factors are annual averages |
 | Time-of-use price | An electricity price that depends on the hour of the day |
 | Pre-cooling | Cooling the water reservoir in advance, during cleaner or cheaper hours, so less cooling is needed later |
 
