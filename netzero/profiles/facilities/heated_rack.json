@@ -1,0 +1,267 @@
+{
+  "facility_id": "heated_rack",
+  "name": "난방 가능한 소형 수경 랙 (임시 시설)",
+  "description": "제주 겨울 난방 비교용 임시 시설. small_rack에서 펠티어를 빼고 히트펌프(냉난방)와 경유 백업 온풍기를 넣었다. 외피(envelope) 크기는 평가 대상(1번) 확정 전 임시값이다. fuel_heater의 power_w는 연료 투입 전력(열출력/효율)으로, 최적화기가 연료 사용을 에너지 비용으로 보게 하려는 값이다. 물리 시뮬레이터는 이 장비를 연료로 계산하고 전기는 버너·송풍기 보조 전력만 센다.",
+  "step_minutes": 60,
+  "prior_thermal_coupling": 0.1,
+  "envelope": {
+    "cover": "double_pe",
+    "cover_area_m2": 30,
+    "volume_m3": 20,
+    "ach_per_hour": 0.5,
+    "note": "placeholder until 평가 대상(시설 유형·규모) is decided; UA = 4.0*30 + 0.335*0.5*20 ≈ 123 W/K"
+  },
+  "devices": [
+    {
+      "id": "heat_pump_heat",
+      "name": "히트펌프 난방 (3.5 kW급, 공기 대 공기)",
+      "type": "heat_pump",
+      "functions": [
+        "water_temp_up"
+      ],
+      "unit": "min",
+      "levels": [
+        0,
+        30,
+        60
+      ],
+      "power_w": 1200,
+      "effects": {
+        "water_temperature": {
+          "model": "direct",
+          "prior": 0.008
+        }
+      },
+      "physical": {
+        "preset": "heat_pump_heating"
+      }
+    },
+    {
+      "id": "heat_pump_cool",
+      "name": "히트펌프 냉방 (같은 실외기, 냉방 모드)",
+      "type": "heat_pump",
+      "functions": [
+        "water_temp_down"
+      ],
+      "unit": "min",
+      "levels": [
+        0,
+        30,
+        60
+      ],
+      "power_w": 800,
+      "effects": {
+        "water_temperature": {
+          "model": "direct",
+          "prior": -0.008
+        }
+      },
+      "physical": {
+        "preset": "heat_pump_cooling"
+      }
+    },
+    {
+      "id": "fuel_heater",
+      "name": "경유 온풍기 (백업 난방, 3 kW 열출력)",
+      "type": "fuel_heater",
+      "functions": [
+        "water_temp_up"
+      ],
+      "unit": "min",
+      "levels": [
+        0,
+        60
+      ],
+      "power_w": 4000,
+      "effects": {
+        "water_temperature": {
+          "model": "direct",
+          "prior": 0.006
+        }
+      },
+      "physical": {
+        "preset": "fuel_heater",
+        "fuel": "diesel",
+        "heat_output_w": 3000
+      }
+    },
+    {
+      "id": "main_pump",
+      "name": "메인 순환펌프",
+      "type": "circulation_pump",
+      "functions": [
+        "flow_up",
+        "turbidity_down"
+      ],
+      "unit": "min",
+      "levels": [
+        0,
+        5,
+        10,
+        20,
+        30
+      ],
+      "power_w": 18,
+      "effects": {
+        "flow_ratio": {
+          "model": "direct",
+          "prior": 0.003
+        },
+        "turbidity": {
+          "model": "direct",
+          "prior": -0.01
+        }
+      }
+    },
+    {
+      "id": "oxygen_pump",
+      "name": "산소펌프",
+      "type": "aerator",
+      "functions": [
+        "oxygen_supply"
+      ],
+      "unit": "min",
+      "levels": [
+        10,
+        20
+      ],
+      "min_level": 10,
+      "power_w": 4
+    },
+    {
+      "id": "vent_fan",
+      "name": "환풍기",
+      "type": "ventilation_fan",
+      "functions": [
+        "air_exchange",
+        "water_temp_down"
+      ],
+      "unit": "min",
+      "levels": [
+        0,
+        15,
+        30,
+        60
+      ],
+      "power_w": 12,
+      "effects": {
+        "water_temperature": {
+          "model": "exchange",
+          "prior": 0.003
+        }
+      }
+    },
+    {
+      "id": "nutrient_doser",
+      "name": "양액 공급 펌프",
+      "type": "dosing_pump",
+      "functions": [
+        "ec_up"
+      ],
+      "unit": "ml",
+      "levels": [
+        0,
+        5,
+        10,
+        20
+      ],
+      "energy_wh_per_unit": 0.05,
+      "resource_per_unit": {
+        "nutrient_ml": 1.0
+      },
+      "effects": {
+        "EC": {
+          "model": "direct",
+          "prior": 0.01
+        }
+      }
+    },
+    {
+      "id": "fresh_water_valve",
+      "name": "급수 밸브 (희석)",
+      "type": "fresh_water_valve",
+      "functions": [
+        "ec_down"
+      ],
+      "unit": "L",
+      "levels": [
+        0,
+        1,
+        2,
+        4
+      ],
+      "energy_wh_per_unit": 0.1,
+      "resource_per_unit": {
+        "water_l": 1.0
+      },
+      "effects": {
+        "EC": {
+          "model": "dilution",
+          "prior": -0.015
+        }
+      }
+    }
+  ],
+  "simulator_truth": {
+    "thermal_coupling": 0.12,
+    "solar_gain_c_per_h": 0.6,
+    "greenhouse_air_offset_c": 2.0,
+    "device_effects": {
+      "main_pump": {
+        "flow_gain": 0.025,
+        "turbidity_gain": 0.004,
+        "water_temperature": 0.002
+      },
+      "vent_fan": {
+        "water_temperature_exchange": 0.006
+      },
+      "nutrient_doser": {
+        "EC": 0.007
+      },
+      "fresh_water_valve": {
+        "EC_dilution": -0.017
+      },
+      "heat_pump_heat": {
+        "water_temperature": 0.007
+      },
+      "heat_pump_cool": {
+        "water_temperature": -0.007
+      },
+      "fuel_heater": {
+        "water_temperature": 0.005
+      }
+    },
+    "power_factor": {},
+    "flow": {
+      "decay_per_h": 0.05,
+      "floor": 0.4,
+      "max": 1.06
+    },
+    "ec": {
+      "uptake_per_h": 0.01,
+      "evaporation_per_c": 0.0004
+    },
+    "turbidity": {
+      "rise_per_h": 0.04
+    },
+    "ph": {
+      "mean": 6.15,
+      "reversion": 0.05,
+      "drift_sd": 0.02
+    },
+    "process_noise": {
+      "water_temperature": 0.05,
+      "flow_ratio": 0.005,
+      "EC": 0.003,
+      "turbidity": 0.01
+    },
+    "sensor_noise": {
+      "water_temperature": 0.1,
+      "flow_ratio": 0.01,
+      "EC": 0.02,
+      "turbidity": 0.04,
+      "pH": 0.03
+    },
+    "spike_prob": 0.004
+  }
+}

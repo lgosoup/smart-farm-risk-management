@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Mapping
 
+from .equipment_data import DO_THETA, do_saturation_mg_l
 from .config import EnvironmentConfig, EquipmentConfig, WeatherPoint
 from .state import PhysicalState
 
@@ -88,8 +89,8 @@ def advance_rootzone_crop(
     canopy_net_w -= latent_w
     state.canopy_temperature_c += canopy_net_w * dt_seconds / config.canopy_heat_capacity_j_k
 
-    do_sat = max(0.0, 14.6 - 0.4 * state.water_temperature_c + 0.008 * state.water_temperature_c ** 2)
-    kla_per_hour = sum(
+    do_sat = do_saturation_mg_l(state.water_temperature_c)
+    kla_per_hour = DO_THETA ** (state.water_temperature_c - 20.0) * sum(
         config.reservoir.oxygen_transfer_per_hour_by_equipment.get(equipment_id, 0.0)
         * equipment_outputs[equipment_id]
         for equipment_id in equipment

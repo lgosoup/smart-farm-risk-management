@@ -50,6 +50,15 @@ class HydroponicEnvironment:
         self._availability_override = {}
         self._effect_scale = {item.equipment_id: 1.0 for item in self.config.equipment}
         self._sensor_faults = {}
+        bias_rng = random.Random(f"sensor-bias:{seed}")
+        self._sensor_bias_draw = {
+            name: max(-2.0 * sd, min(2.0 * sd, bias_rng.gauss(0.0, sd)))
+            for name, sd in sorted(self.config.sensor_bias_sd.items()) if sd > 0
+        }
+        self._sensor_bias_relative_draw = {
+            name: max(-2.0 * sd, min(2.0 * sd, bias_rng.gauss(0.0, sd)))
+            for name, sd in sorted(self.config.sensor_bias_relative_sd.items()) if sd > 0
+        }
         self.state = PhysicalState(
             time_seconds=0.0,
             air_temperature_c=self.config.initial_air_temperature_c,
@@ -135,6 +144,7 @@ class HydroponicEnvironment:
             item.equipment_id: replace(
                 item,
                 available=item.available and self._availability_override.get(item.equipment_id, True),
+                effect_scale=item.effect_scale * self._effect_scale.get(item.equipment_id, 1.0),
                 effects_per_hour_at_full_output={
                     key: value * self._effect_scale.get(item.equipment_id, 1.0)
                     for key, value in item.effects_per_hour_at_full_output.items()
@@ -191,6 +201,8 @@ class HydroponicEnvironment:
             "pv_curtailment_kwh": 0.0,
             "unmet_load_kwh": 0.0,
             "condensate_kg": 0.0,
+            "fuel_kwh": 0.0,
+            "fuel_co2_kg": 0.0,
         }
         resource_deltas: Dict[str, float] = {}
         ion_residuals: Dict[str, float] = {}
@@ -200,7 +212,7 @@ class HydroponicEnvironment:
         for step_duration in substep_durations:
             dt_seconds = float(step_duration)
             outputs = self._advance_actuators(equipment, dt_seconds)
-            load_w = self._equipment_load_w(outputs, equipment, interval_seconds)
+            load_w = self._equipment_load_w(outputs, equipment, interval_seconds, active_weather)
             requested_load_w = load_w
             soc_before = state.battery_soc
             dispatch = dispatch_power(
@@ -221,7 +233,7 @@ class HydroponicEnvironment:
                 outputs = {equipment_id: output * service_fraction for equipment_id, output in outputs.items()}
                 for equipment_id, output in outputs.items():
                     state.actuator_output[equipment_id] = output
-                load_w = self._equipment_load_w(outputs, equipment, interval_seconds)
+                load_w = self._equipment_load_w(outputs, equipment, interval_seconds, active_weather)
                 dispatch = dispatch_power(
                     load_w=load_w,
                     weather=active_weather,
@@ -285,7 +297,12 @@ class HydroponicEnvironment:
                 item = equipment[equipment_id]
                 average_outputs[equipment_id] += output * dt_seconds / interval_seconds
                 if item.unit == "min":
-                    device_energy_wh[equipment_id] += item.power_at(output) * dt_seconds / 3600.0
+                    device_energy_wh[equipment_id] += (
+                        self._device_power_w(item, output, active_weather) * dt_seconds / 3600.0
+                    )
+                    fuel_kwh = item.fuel_power_w(output, active_weather.outdoor_temperature_c) * dt_seconds / 3.6e6
+                    totals["fuel_kwh"] += fuel_kwh
+                    totals["fuel_co2_kg"] += fuel_kwh * item.fuel_co2_kg_per_kwh_fuel
                 else:
                     device_energy_wh[equipment_id] += (
                         item.energy_wh_per_unit * item.max_level * output * dt_seconds / interval_seconds
@@ -441,15 +458,25 @@ class HydroponicEnvironment:
         """Return a copy of truth-bearing trace; do not pass it to a controller."""
         return copy.deepcopy(self.trace)
 
-    @staticmethod
+    def _indoor_temperature_for(self, item: EquipmentConfig) -> float:
+        state = self._require_state()
+        return state.water_temperature_c if item.thermal_target == "water" else state.air_temperature_c
+
+    def _device_power_w(self, item: EquipmentConfig, output: float, weather: WeatherPoint) -> float:
+        return item.electric_power_w(output, self._indoor_temperature_for(item), weather.outdoor_temperature_c)
+
     def _equipment_load_w(
-        outputs: Mapping[str, float], equipment: Mapping[str, EquipmentConfig], interval_seconds: float
+        self,
+        outputs: Mapping[str, float],
+        equipment: Mapping[str, EquipmentConfig],
+        interval_seconds: float,
+        weather: WeatherPoint,
     ) -> float:
         load_w = 0.0
         for equipment_id, item in equipment.items():
             output = outputs[equipment_id]
             if item.unit == "min":
-                load_w += item.power_at(output)
+                load_w += self._device_power_w(item, output, weather)
             elif interval_seconds > 0:
                 load_w += item.energy_wh_per_unit * item.max_level * output * 3600.0 / interval_seconds
         return load_w
@@ -501,6 +528,20 @@ class HydroponicEnvironment:
         ventilation_ua = c_air * air_exchange_per_hour / 3600.0
         air_ua = self.config.envelope_ua_w_k + ventilation_ua
         air_source_w = self.config.air_solar_gain_m2 * weather.solar_w_m2
+        water_device_w = 0.0
+        for equipment_id, item in equipment.items():
+            output = outputs[equipment_id]
+            heat = item.heat_w(output, weather.outdoor_temperature_c) if item.is_thermal else 0.0
+            if item.thermal_target == "air":
+                air_source_w += heat
+            elif item.thermal_target == "water":
+                water_device_w += heat
+            if item.waste_heat_target is not None and item.unit == "min":
+                waste = self._device_power_w(item, output, weather) * item.waste_heat_fraction
+                if item.waste_heat_target == "air":
+                    air_source_w += waste
+                else:
+                    water_device_w += waste
         if air_ua > 0:
             air_equilibrium = weather.outdoor_temperature_c + air_source_w / air_ua
             state.air_temperature_c = air_equilibrium + (
@@ -510,7 +551,7 @@ class HydroponicEnvironment:
             state.air_temperature_c += air_source_w * dt_seconds / c_air
 
         water_ua = self.config.water_air_ua_w_k
-        water_source_w = self.config.water_solar_gain_w
+        water_source_w = self.config.water_solar_gain_w + water_device_w
         for equipment_id, item in equipment.items():
             output = outputs[equipment_id]
             effects = item.effects_per_hour_at_full_output
@@ -564,7 +605,8 @@ class HydroponicEnvironment:
         uncertainty: Dict[str, float] = {}
         source: Dict[str, str] = {}
         for name, actual in truth.items():
-            noise_sd = float(self.config.sensor_noise_sd.get(name, 0.0))
+            noise_sd = (float(self.config.sensor_noise_sd.get(name, 0.0))
+                        + abs(actual) * float(self.config.sensor_noise_relative.get(name, 0.0)))
             dropout_p = float(self.config.sensor_dropout_probability.get(name, 0.0))
             fault = self._sensor_faults.get(name)
             kind = fault.get("kind") if fault else None
@@ -579,7 +621,15 @@ class HydroponicEnvironment:
                 if kind == "stuck" and name in self._last_observation:
                     reading = self._last_observation[name]
                 else:
-                    reading = actual + float(self.config.sensor_bias.get(name, 0.0))
+                    reading = (
+                        actual
+                        + float(self.config.sensor_bias.get(name, 0.0))
+                        + self._sensor_bias_draw.get(name, 0.0)
+                        + actual * self._sensor_bias_relative_draw.get(name, 0.0)
+                    )
+                    elapsed_days = state.time_seconds / 86400.0
+                    reading += float(self.config.sensor_drift_per_day.get(name, 0.0)) * elapsed_days
+                    reading += actual * float(self.config.sensor_drift_relative_per_day.get(name, 0.0)) * elapsed_days
                 if kind == "drift":
                     elapsed_h = (state.time_seconds - float(fault["start_time_seconds"])) / 3600.0
                     reading += float(fault["value"]) * elapsed_h

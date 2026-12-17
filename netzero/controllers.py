@@ -85,6 +85,13 @@ class ThresholdController(Controller):
             elif d.type == "ventilation_fan":
                 if outdoor < wt - 1.0 and wt > tg["water_temperature"] - 0.5:
                     u[d.id] = top
+            if "water_temp_up" in d.functions:
+                # thermostat heating, mirrored from cooling; a fuel heater is backup only
+                backup = d.type == "fuel_heater"
+                if wt < tg["water_temperature"] - (1.5 if backup else 1.0):
+                    u[d.id] = top
+                elif not backup and wt < tg["water_temperature"] - 0.3:
+                    u[d.id] = mid
             if "flow_up" in d.functions:
                 timer = min(d.levels, key=lambda x: abs(x - top * self.pump_timer_fraction))
                 u[d.id] = top if (fr < 0.95 or obs["turbidity"] > 0.7) else timer

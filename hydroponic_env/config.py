@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from typing import Dict, Mapping, Optional, Tuple
 
 from netzero.facility import Facility
@@ -203,6 +203,23 @@ class ReservoirConfig:
         raise ValueError("volume is outside the configured curve")
 
 
+def _interp(points: Tuple[Tuple[float, float], ...], x: float) -> float:
+    """Piecewise-linear interpolation, clamped at both ends."""
+    if not points:
+        return 0.0
+    if x <= points[0][0]:
+        return points[0][1]
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / max(x1 - x0, 1e-9)
+    return points[-1][1]
+
+
+def _bilinear(rows_x: Tuple[float, ...], cols_x: Tuple[float, ...], table, row_value: float, col_value: float) -> float:
+    columns = [_interp(tuple(zip(cols_x, row)), col_value) for row in table]
+    return _interp(tuple(zip(rows_x, columns)), row_value)
+
+
 @dataclass(frozen=True)
 class EquipmentConfig:
     equipment_id: str
@@ -221,8 +238,42 @@ class EquipmentConfig:
     min_on_seconds: float = 0.0
     min_off_seconds: float = 0.0
     dead_time_seconds: float = 0.0
+    # --- heat in watts (R-011): used instead of the degC/h effects when thermal_target is set ---
+    thermal_target: Optional[str] = None  # "air" | "water"
+    thermal_capacity_w: float = 0.0  # signed heat at full output (+ heating, - cooling)
+    capacity_curve_outdoor: Tuple[Tuple[float, float], ...] = ()  # (outdoor degC, signed W at full output)
+    nominal_capacity_curve_outdoor: Tuple[Tuple[float, float], ...] = ()  # (outdoor degC, |W| at rated point)
+    cop: Optional[float] = None  # constant COP when no table is given
+    cop_table_indoor_c: Tuple[float, ...] = ()
+    cop_table_outdoor_c: Tuple[float, ...] = ()
+    cop_table: Tuple[Tuple[float, ...], ...] = ()  # rows = indoor, columns = outdoor (nominal COP)
+    cop_max_curve_outdoor: Tuple[Tuple[float, float], ...] = ()  # (outdoor degC, COP at full output)
+    cop_scale: float = 1.0  # premium 1.0 / typical 0.85 / budget 0.70
+    sensible_heat_ratio: float = 1.0  # cooling: electric = |Q_sensible| / (SHR * COP)
+    fuel_efficiency: Optional[float] = None  # fuel heater: fuel energy = heat / efficiency
+    fuel_co2_kg_per_kwh_fuel: float = 0.0
+    fuel_aux_electric_fraction: float = 0.0  # burner/blower electricity per unit fuel energy
+    waste_heat_target: Optional[str] = None  # electric input that ends up as heat ("air" | "water")
+    waste_heat_fraction: float = 1.0
+    effect_scale: float = 1.0  # degradation of delivered heat; electricity is unchanged
 
     def __post_init__(self) -> None:
+        for name in ("thermal_target", "waste_heat_target"):
+            if getattr(self, name) not in (None, "air", "water"):
+                raise ValueError(f"equipment.{self.equipment_id}.{name} must be 'air', 'water' or None")
+        if self.cop is not None and self.cop <= 0:
+            raise ValueError(f"equipment.{self.equipment_id}.cop must be positive")
+        if self.cop_table:
+            if len(self.cop_table) != len(self.cop_table_indoor_c) or any(
+                len(row) != len(self.cop_table_outdoor_c) for row in self.cop_table
+            ):
+                raise ValueError(f"equipment.{self.equipment_id}.cop_table shape must match its axes")
+        if self.cop_scale <= 0 or not 0 < self.sensible_heat_ratio <= 1:
+            raise ValueError(f"equipment.{self.equipment_id} cop_scale/sensible_heat_ratio are invalid")
+        if self.fuel_efficiency is not None and not 0 < self.fuel_efficiency <= 1:
+            raise ValueError(f"equipment.{self.equipment_id}.fuel_efficiency must be in (0, 1]")
+        if not 0 <= self.waste_heat_fraction <= 1:
+            raise ValueError(f"equipment.{self.equipment_id}.waste_heat_fraction must be in [0, 1]")
         if not self.equipment_id:
             raise ValueError("equipment.equipment_id is required")
         if not self.levels or any(level < 0 for level in self.levels):
@@ -254,6 +305,52 @@ class EquipmentConfig:
     @property
     def max_level(self) -> float:
         return self.levels[-1]
+
+    # --- heat, COP and fuel (R-011) ---
+    @property
+    def is_thermal(self) -> bool:
+        return self.thermal_target is not None and (bool(self.capacity_curve_outdoor) or self.thermal_capacity_w != 0.0)
+
+    def rated_heat_w(self, output: float, outdoor_c: float) -> float:
+        """Signed heat at this output before degradation."""
+        full = (_interp(self.capacity_curve_outdoor, outdoor_c)
+                if self.capacity_curve_outdoor else self.thermal_capacity_w)
+        return full * min(1.0, max(0.0, output))
+
+    def heat_w(self, output: float, outdoor_c: float) -> float:
+        """Signed heat delivered to thermal_target, after degradation."""
+        return self.rated_heat_w(output, outdoor_c) * self.effect_scale
+
+    def cop_at(self, output: float, indoor_c: float, outdoor_c: float) -> Optional[float]:
+        if self.cop_table:
+            nominal = _bilinear(self.cop_table_indoor_c, self.cop_table_outdoor_c, self.cop_table, indoor_c, outdoor_c)
+        elif self.cop is not None:
+            nominal = self.cop
+        else:
+            return None
+        if self.cop_max_curve_outdoor and self.nominal_capacity_curve_outdoor:
+            q = abs(self.rated_heat_w(output, outdoor_c))
+            q_nom = _interp(self.nominal_capacity_curve_outdoor, outdoor_c)
+            q_max = abs(self.rated_heat_w(1.0, outdoor_c))
+            if q > q_nom and q_max > q_nom:
+                cop_max = _interp(self.cop_max_curve_outdoor, outdoor_c)
+                nominal += (cop_max - nominal) * (q - q_nom) / (q_max - q_nom)
+        return max(nominal * self.cop_scale, 1e-6)
+
+    def fuel_power_w(self, output: float, outdoor_c: float) -> float:
+        if self.fuel_efficiency is None:
+            return 0.0
+        return abs(self.rated_heat_w(output, outdoor_c)) / self.fuel_efficiency
+
+    def electric_power_w(self, output: float, indoor_c: float, outdoor_c: float) -> float:
+        """Electric input; for heat devices it follows heat and COP, otherwise the power curve."""
+        if self.fuel_efficiency is not None:
+            return self.fuel_power_w(output, outdoor_c) * self.fuel_aux_electric_fraction
+        if self.is_thermal:
+            cop = self.cop_at(output, indoor_c, outdoor_c)
+            if cop is not None:
+                return abs(self.rated_heat_w(output, outdoor_c)) / (self.sensible_heat_ratio * cop)
+        return self.power_at(output)
 
     def power_at(self, output: float) -> float:
         if not self.power_curve:
@@ -307,6 +404,13 @@ class EnvironmentConfig:
     sensor_noise_sd: Mapping[str, float] = field(default_factory=dict)
     sensor_dropout_probability: Mapping[str, float] = field(default_factory=dict)
     sensor_bias: Mapping[str, float] = field(default_factory=dict)
+    # R-011 sensor model: noise SD can scale with the reading; a per-run bias is drawn once at reset
+    # from N(0, sd^2) and clipped at +/-2 sd (= datasheet accuracy a); drift grows linearly per day.
+    sensor_noise_relative: Mapping[str, float] = field(default_factory=dict)
+    sensor_bias_sd: Mapping[str, float] = field(default_factory=dict)
+    sensor_bias_relative_sd: Mapping[str, float] = field(default_factory=dict)
+    sensor_drift_per_day: Mapping[str, float] = field(default_factory=dict)
+    sensor_drift_relative_per_day: Mapping[str, float] = field(default_factory=dict)
     default_weather: WeatherPoint = field(default_factory=WeatherPoint)
     max_episode_steps: Optional[int] = None
     parameters: Mapping[str, ParameterValue] = field(default_factory=dict)
@@ -417,58 +521,174 @@ def config_to_dict(config: EnvironmentConfig) -> Dict[str, object]:
     return convert(config)
 
 
+def _physical_preset(device, block: Mapping[str, object], hp_curve: str) -> Dict[str, object]:
+    """Expand a facility-JSON "physical" block into EquipmentConfig fields (values: equipment_data)."""
+    from . import equipment_data as ed
+
+    preset = str(block.get("preset", ""))
+    out: Dict[str, object] = {}
+    if preset == "heat_pump_heating":
+        out = dict(
+            thermal_target="air",
+            capacity_curve_outdoor=ed.HP_HEAT_MAX_W,
+            nominal_capacity_curve_outdoor=ed.HP_HEAT_NOMINAL_W,
+            cop_table_indoor_c=ed.HP_HEAT_COP_INDOOR_C,
+            cop_table_outdoor_c=ed.HP_HEAT_COP_OUTDOOR_C,
+            cop_table=ed.HP_HEAT_COP_TABLE,
+            cop_max_curve_outdoor=ed.HP_HEAT_COP_MAX,
+            cop_scale=ed.HP_CURVE_SCALE[hp_curve],
+            effect_quality="manufacturer" if hp_curve == "premium" else "estimated",
+            effect_source=f"item 2 research A 0.1, 3.5 kW air-to-air heat pump, {hp_curve} curve",
+        )
+    elif preset == "heat_pump_cooling":
+        out = dict(
+            thermal_target="air",
+            capacity_curve_outdoor=ed.HP_COOL_SENSIBLE_W,
+            cop_table_indoor_c=(27.0,),
+            cop_table_outdoor_c=ed.HP_COOL_OUTDOOR_C,
+            cop_table=(ed.HP_COOL_COP,),
+            cop_scale=ed.HP_CURVE_SCALE[hp_curve],
+            sensible_heat_ratio=ed.HP_COOL_SHR,
+            effect_quality="manufacturer" if hp_curve == "premium" else "estimated",
+            effect_source=f"item 2 research A 0.1, 3.5 kW air-to-air heat pump cooling, {hp_curve} curve",
+        )
+    elif preset == "fuel_heater":
+        fuel = str(block.get("fuel", "diesel"))
+        out = dict(
+            thermal_target="air",
+            thermal_capacity_w=float(block["heat_output_w"]),
+            fuel_efficiency=float(block.get("efficiency", ed.FUEL_EFFICIENCY)),
+            fuel_co2_kg_per_kwh_fuel=ed.FUEL_CO2_KG_PER_KWH_FUEL[fuel],
+            fuel_aux_electric_fraction=ed.FUEL_AUX_ELECTRIC_FRACTION,
+            effect_quality="literature",
+            effect_source=f"item 2 research A 0.2, {fuel} hot-air heater",
+        )
+    elif preset in {"electric_heater_air", "electric_heater_water"}:
+        out = dict(
+            thermal_target="air" if preset.endswith("air") else "water",
+            thermal_capacity_w=float(device.power_w),
+            cop=ed.ELECTRIC_HEATER_COP,
+            effect_quality="literature",
+            effect_source="item 2 research A 0.3, resistance heater (COP 1)",
+        )
+    elif preset in {"chiller", "peltier"}:
+        cop = float(block.get("cop", ed.CHILLER_COP if preset == "chiller" else ed.PELTIER_COP))
+        out = dict(
+            thermal_target="water",
+            thermal_capacity_w=-float(device.power_w) * cop,
+            cop=cop,
+            effect_quality="manufacturer",
+            effect_source=f"item 2 research A 0.4, {preset} COP {cop}",
+        )
+    elif preset == "led":
+        out = dict(waste_heat_target="air", waste_heat_fraction=1.0,
+                   effect_source="item 2 research B: LED light and heat end up as room heat")
+    elif preset:
+        raise ValueError(f"device {device.id}: unknown physical preset {preset!r}")
+    for key, value in block.items():
+        if key in {"preset", "fuel", "heat_output_w", "efficiency"}:
+            continue
+        out[key] = tuple(tuple(v) if isinstance(v, list) else v for v in value) if isinstance(value, list) else value
+    return out
+
+
 def config_from_netzero_facility(
     facility: Facility,
     *,
     decision_interval_minutes: int = 15,
     physics_step_minutes: int = 5,
     reservoir: Optional[ReservoirConfig] = None,
+    hp_curve: str = "typical",
+    aeration_scale: float = 1.0,
+    sensor_bias: bool = True,
 ) -> EnvironmentConfig:
     """Adapt a legacy profile and scale its per-step command levels.
 
     Legacy device effects are model priors, not validated physical parameters.
     They are converted to approximate full-output changes per hour and labeled
-    as assumed. Reservoir and thermal defaults are also explicitly assumed.
+    as assumed. A device may carry a "physical" block (or preset) with heat in
+    watts, COP and fuel data from the item 2 research; those replace the
+    degC/h prior for that device. Reservoir and thermal defaults are assumed
+    unless the facility gives an "envelope" block.
     """
+    from . import equipment_data as ed
+
     if facility.step_minutes <= 0:
         raise ValueError("legacy facility step_minutes must be positive")
+    if hp_curve not in ed.HP_CURVE_SCALE:
+        raise ValueError(f"hp_curve must be one of {sorted(ed.HP_CURVE_SCALE)}")
+    raw_devices = {str(d.get("id")): d for d in (facility.raw.get("devices") or []) if isinstance(d, Mapping)}
+    envelope = facility.raw.get("envelope") if isinstance(facility.raw.get("envelope"), Mapping) else None
+    volume_m3 = float(envelope["volume_m3"]) if envelope else None
     ratio = decision_interval_minutes / facility.step_minutes
     equipment = []
+    oxygen_transfer: Dict[str, float] = {}
+    res_capacity_l = reservoir.capacity_l if reservoir else 100.0
     for device in facility.devices:
         levels = tuple(sorted({round(level * ratio, 8) for level in device.levels}))
+        physical = _physical_preset(device, raw_devices.get(device.id, {}).get("physical") or {}, hp_curve)
         effects: Dict[str, float] = {}
+        if not physical.get("thermal_target"):
+            for effect in device.effects:
+                if effect.var == "water_temperature" and effect.model == "direct":
+                    effects["water_heat_delta_c_per_hour"] = effect.prior * max(device.levels)
+                elif effect.var == "water_temperature" and effect.model == "exchange":
+                    effects["water_exchange_per_hour"] = effect.prior * max(device.levels)
         for effect in device.effects:
-            if effect.var == "water_temperature" and effect.model == "direct":
-                effects["water_heat_delta_c_per_hour"] = effect.prior * max(device.levels)
-            elif effect.var == "water_temperature" and effect.model == "exchange":
-                effects["water_exchange_per_hour"] = effect.prior * max(device.levels)
-            elif effect.var == "flow_ratio":
+            if effect.var == "flow_ratio":
                 effects["flow_delta_per_hour"] = effect.prior * max(device.levels)
         if "air_exchange" in device.functions:
-            effects["air_exchange_per_hour"] = 0.5
-        equipment.append(
-            EquipmentConfig(
-                equipment_id=device.id,
-                unit=device.unit,
-                levels=levels,
-                rated_power_w=device.power_w,
-                energy_wh_per_unit=device.energy_wh_per_unit,
-                resource_per_unit=copy.deepcopy(device.resource_per_unit),
-                effects_per_hour_at_full_output=effects,
-                effect_quality="assumed",
-                effect_source=f"legacy prior from facility {facility.facility_id}",
-                available=True,
+            # fan airflow ~15 m3/h per W (item 2 research A 0.5, E) when the house volume is known
+            effects["air_exchange_per_hour"] = (
+                device.power_w * 15.0 / volume_m3 if volume_m3 else 0.5
             )
+        if "oxygen_supply" in device.functions:
+            oxygen_transfer[device.id] = ed.aerator_kla_per_hour(device.power_w, res_capacity_l, aeration_scale)
+        if device.type == "circulation_pump":
+            physical.setdefault("waste_heat_target", "water")  # submersible pump heat ends up in the water
+        kwargs = dict(
+            equipment_id=device.id,
+            unit=device.unit,
+            levels=levels,
+            rated_power_w=device.power_w,
+            energy_wh_per_unit=device.energy_wh_per_unit,
+            resource_per_unit=copy.deepcopy(device.resource_per_unit),
+            effects_per_hour_at_full_output=effects,
+            effect_quality="assumed",
+            effect_source=f"legacy prior from facility {facility.facility_id}",
+            available=True,
         )
+        kwargs.update(physical)
+        equipment.append(EquipmentConfig(**kwargs))
 
-    res = reservoir or ReservoirConfig(
-        capacity_l=100.0,
-        initial_volume_l=100.0,
-        parameters={
-            "capacity_l": ParameterValue(100.0, "L", "assumed", "adapter default; replace with tank calibration"),
-            "initial_volume_l": ParameterValue(100.0, "L", "assumed", "adapter default; replace with level reading"),
-        },
-    )
+    if reservoir is not None:
+        res = reservoir
+        if oxygen_transfer and not res.oxygen_transfer_per_hour_by_equipment:
+            res = replace(res, oxygen_transfer_per_hour_by_equipment=oxygen_transfer)
+    else:
+        res = ReservoirConfig(
+            capacity_l=100.0,
+            initial_volume_l=100.0,
+            oxygen_transfer_per_hour_by_equipment=oxygen_transfer,
+            parameters={
+                "capacity_l": ParameterValue(100.0, "L", "assumed", "adapter default; replace with tank calibration"),
+                "initial_volume_l": ParameterValue(100.0, "L", "assumed", "adapter default; replace with level reading"),
+                "aerator_kla_per_hour": ParameterValue(
+                    ed.AERATOR_KLA_PER_HOUR_REF * aeration_scale, "1/h", "estimated",
+                    "item 2 research B S2: 4 W pump in 100 L, SOTE 1 %, scaled by W/L",
+                ),
+            },
+        )
+    if envelope:
+        u = float(envelope.get("u_cover_w_m2k", ed.U_COVER_W_M2K[str(envelope.get("cover", "double_pe"))]))
+        ua = ed.envelope_ua_w_k(float(envelope["cover_area_m2"]), u, float(envelope.get("ach_per_hour", 0.5)), volume_m3)
+        air_capacity = ed.AIR_HEAT_CAPACITY_J_M3K * volume_m3
+        envelope_source = "item 2 research A 0.7: UA = U*A_cover + 0.335*ACH*V; facility envelope block"
+        envelope_quality = "estimated"
+    else:
+        ua, air_capacity = 30.0, 100000.0
+        envelope_source = "adapter MVP default (about 7.5 m2 of double-PE cover)"
+        envelope_quality = "assumed"
     return EnvironmentConfig(
         facility_id=facility.facility_id,
         decision_interval_minutes=decision_interval_minutes,
@@ -477,15 +697,42 @@ def config_from_netzero_facility(
         equipment=tuple(equipment),
         initial_air_temperature_c=25.0,
         initial_water_temperature_c=22.0,
-        thermal_capacity_air_j_k=100000.0,
-        envelope_ua_w_k=30.0,
+        thermal_capacity_air_j_k=air_capacity,
+        envelope_ua_w_k=ua,
         water_air_ua_w_k=5.0,
+        sensor_noise_sd=dict(ed.SENSOR_NOISE_SD),
+        sensor_noise_relative=dict(ed.SENSOR_NOISE_RELATIVE),
+        sensor_bias_sd=dict(ed.SENSOR_BIAS_SD) if sensor_bias else {},
+        sensor_bias_relative_sd=dict(ed.SENSOR_BIAS_RELATIVE_SD) if sensor_bias else {},
         parameters={
-            "thermal_capacity_air_j_k": ParameterValue(100000.0, "J/K", "assumed", "adapter MVP default"),
-            "envelope_ua_w_k": ParameterValue(30.0, "W/K", "assumed", "adapter MVP default"),
+            "thermal_capacity_air_j_k": ParameterValue(air_capacity, "J/K", envelope_quality, envelope_source),
+            "envelope_ua_w_k": ParameterValue(ua, "W/K", envelope_quality, envelope_source),
             "water_air_ua_w_k": ParameterValue(5.0, "W/K", "assumed", "adapter MVP default"),
             "air_exchange_per_hour": ParameterValue(0.5, "1/h", "assumed", "legacy air_exchange capability default"),
+            "sensor_noise_and_bias": ParameterValue(
+                1.0 if sensor_bias else 0.0, "1", "literature",
+                "item 6 research C: datasheet accuracy a, bias ~ N(0,(a/2)^2) clipped at +/-a, noise = repeatability",
+            ),
         },
+    )
+
+
+def apply_sensor_stress(config: EnvironmentConfig, level: str) -> EnvironmentConfig:
+    """Add drift and dropout from the item 6 stress presets ("mild" | "severe")."""
+    from . import equipment_data as ed
+
+    if level in ("", "none"):
+        return config
+    preset = ed.SENSOR_STRESS[level]
+    dropout = {
+        name: ed.dropout_per_observation(p, config.decision_interval_minutes)
+        for name, p in preset["dropout_per_5min"].items()
+    }
+    return replace(
+        config,
+        sensor_drift_per_day=dict(preset["drift_per_day"]),
+        sensor_drift_relative_per_day=dict(preset["drift_relative_per_day"]),
+        sensor_dropout_probability=dropout,
     )
 
 

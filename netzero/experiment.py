@@ -31,7 +31,15 @@ from hydroponic_env.controller_adapters import (
     legacy_observation_values,
     make_decision_context,
 )
-from hydroponic_env.config import config_to_dict
+from hydroponic_env.config import apply_sensor_stress, config_from_netzero_facility, config_to_dict
+from hydroponic_env.equipment_data import (
+    DO_MIN_MG_L,
+    DO_TARGET_SATURATION_FRACTION,
+    HP_CURVE_SCALE,
+    SENSOR_STRESS,
+    WATER_TEMP_LIMIT_C,
+    do_saturation_mg_l,
+)
 from hydroponic_env.metrics import paired_seed_differences, summarize_samples
 from hydroponic_env.scenarios import ScenarioEvent, WeatherGridScenario, build_climate_scenario
 
@@ -185,11 +193,13 @@ def _scope_and_kpi(
     total_load_kwh: Optional[float],
     nutrient_ml: Optional[float],
     drain_water_l: Optional[float],
+    heating_fuel_kg: Optional[float] = None,
 ) -> Dict[str, object]:
     """Scope items and KPIs from 협업/계약.md 1.4. None means "제외" (not modeled)."""
     out: Dict[str, object] = {
         "co2e_electricity_kg": round(carbon_electricity_kg, 4),
-        "co2e_heating_fuel_kg": None,
+        "co2e_heating_fuel_kg": round(heating_fuel_kg, 4) if heating_fuel_kg is not None else None,
+        "co2e_total_kg": round(carbon_electricity_kg + (heating_fuel_kg or 0.0), 4),
         "co2e_fertilizer_kg": None,
         "co2e_embodied_kg": None,
         "kpi_carbon_per_kg_produce": None,
@@ -400,6 +410,11 @@ def run_physical_episode(
     physics_step_minutes: int = 5,
     solar_peak_w_m2: float = 800.0,
     with_trace: bool = True,
+    hp_curve: str = "typical",
+    aeration_scale: float = 1.0,
+    sensor_bias: bool = True,
+    sensor_stress: str = "none",
+    water_temp_limit_c: float = WATER_TEMP_LIMIT_C,
 ) -> EpisodeResult:
     """Run a controller against the new substepped physical environment.
 
@@ -424,11 +439,14 @@ def run_physical_episode(
             "specific_leaf_area_m2_per_kg": ParameterValue(20.0, "m2/kg", "assumed", "MVP crop-growth default"),
         },
     )
-    base_config = NetZeroAdapter(
+    base_config = apply_sensor_stress(config_from_netzero_facility(
         facility,
         decision_interval_minutes=step_minutes,
         physics_step_minutes=physics_step_minutes,
-    ).config
+        hp_curve=hp_curve,
+        aeration_scale=aeration_scale,
+        sensor_bias=sensor_bias,
+    ), sensor_stress)
     config = replace(
         base_config,
         crop=crop_config,
@@ -489,8 +507,10 @@ def run_physical_episode(
     totals = {key: 0.0 for key in (
         "device_load_kwh", "total_load_kwh", "grid_import_kwh", "grid_export_kwh", "pv_kwh",
         "pv_self_consumption_kwh", "carbon_kg", "cost", "unmet_load_kwh", "water_in_l",
-        "water_out_l", "battery_throughput_kwh",
+        "water_out_l", "battery_throughput_kwh", "fuel_kwh", "fuel_co2_kg",
     )}
+    has_fuel = any(item.fuel_efficiency is not None for item in config.equipment)
+    do_below_min_steps = do_below_target_steps = water_over_limit_steps = 0
     risk_values: List[float] = []
     trace: List[Dict[str, object]] = []
     max_power_residual_w = 0.0
@@ -559,6 +579,11 @@ def run_physical_episode(
         }
         evaluation = crop_model.evaluate(crop_state)
         in_range += int(crop_model.in_optimal_range(evaluation))
+        do_below_min_steps += int(state.dissolved_oxygen_mg_l < DO_MIN_MG_L)
+        do_below_target_steps += int(
+            state.dissolved_oxygen_mg_l < DO_TARGET_SATURATION_FRACTION * do_saturation_mg_l(state.water_temperature_c)
+        )
+        water_over_limit_steps += int(state.water_temperature_c > water_temp_limit_c)
         alert += int(evaluation.is_alert)
         danger += int(bool(crop_model.danger_vars(evaluation)))
         risk_values.append(evaluation.risk_score)
@@ -629,11 +654,17 @@ def run_physical_episode(
         ),
         "max_power_balance_residual_w": max_power_residual_w,
         "max_water_balance_residual_l": max_water_residual_l,
+        "fuel_kwh": totals["fuel_kwh"] if has_fuel else None,
+        "do_below_min_h": do_below_min_steps * step_minutes / 60.0,
+        "do_below_target_rate": do_below_target_steps / n,
+        "water_temp_over_limit_h": water_over_limit_steps * step_minutes / 60.0,
+        "water_temp_limit_c": water_temp_limit_c,
     }
     metrics.update(_scope_and_kpi(  # type: ignore[arg-type]
         totals["carbon_kg"], energy_kwh=totals["device_load_kwh"],
         renewable_kwh=totals["pv_self_consumption_kwh"], total_load_kwh=totals["total_load_kwh"],
         nutrient_ml=None, drain_water_l=totals["water_out_l"],
+        heating_fuel_kg=totals["fuel_co2_kg"] if has_fuel else None,
     ))
     return EpisodeResult(
         facility=facility_name,
@@ -843,6 +874,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     help="physical timeline: grid_outage@step[:duration], water_restriction:<L/h>@step[:duration], degrade:<device>:<factor>@step, remove:<device>@step, sensor_<fault>:<id>[:value]@step[:duration]")
     ap.add_argument("--physics-step-minutes", type=int, default=5, help="physical simulator substep; supports 1, 2, or 5")
     ap.add_argument("--solar-peak-w-m2", type=float, default=800.0)
+    # physical simulator: item 2/6 research options (협업/계약.md 1.5)
+    ap.add_argument("--hp-curve", choices=sorted(HP_CURVE_SCALE), default="typical",
+                    help="heat pump COP curve: premium x1.0 / typical x0.85 / budget x0.70")
+    ap.add_argument("--aeration-scale", type=float, default=1.0,
+                    help="air-stone oxygen transfer relative to SOTE 1%% (0.5 = 0.5%%, 2 = 2%%)")
+    ap.add_argument("--sensor-bias", choices=("on", "off"), default="on",
+                    help="per-run sensor bias from datasheet accuracy; report both on and off")
+    ap.add_argument("--sensor-stress", choices=("none",) + tuple(sorted(SENSOR_STRESS)), default="none",
+                    help="sensor drift and dropout for stress scenarios")
+    ap.add_argument("--water-temp-limit", type=float, default=WATER_TEMP_LIMIT_C,
+                    help="water temperature limit for water_temp_over_limit_h (24 must-hold, 22 recommended, 20 sensitivity)")
     ap.add_argument("--out", default=None, help="result JSON path (default: netzero/results/<timestamp>.json)")
     ap.add_argument("--no-series", action="store_true", help="omit hourly series from the JSON output")
     args = ap.parse_args(argv)
@@ -897,6 +939,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             physics_step_minutes=args.physics_step_minutes,
             solar_peak_w_m2=args.solar_peak_w_m2,
             with_trace=not args.no_series,
+            hp_curve=args.hp_curve,
+            aeration_scale=args.aeration_scale,
+            sensor_bias=args.sensor_bias == "on",
+            sensor_stress=args.sensor_stress,
+            water_temp_limit_c=args.water_temp_limit,
         )
 
     if args.environment == "legacy":
