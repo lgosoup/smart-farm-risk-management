@@ -2,7 +2,7 @@
 
 import json
 import math
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -52,7 +52,7 @@ def parse_power(data, offset):
     rows = []
     for hour in range(8760):
         local = start + timedelta(hours=hour)
-        key = local.astimezone(UTC).strftime("%Y%m%d%H")
+        key = local.astimezone(timezone.utc).strftime("%Y%m%d%H")
         row = [values[field].get(key) for field in FIELDS]
         if any(
             x is None or not math.isfinite(x) or x == header["fill_value"] for x in row
