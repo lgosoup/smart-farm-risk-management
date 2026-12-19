@@ -270,7 +270,7 @@ class HydroponicEnvironment:
             power_residual_max_w = max(power_residual_max_w, abs(dispatch["power_balance_residual_w"]))
             dt_h = dt_seconds / 3600.0
             totals["device_load_kwh"] += load_w * dt_h / 1000.0
-            totals["total_load_kwh"] += (load_w + self.config.energy.auxiliary_load_w) * dt_h / 1000.0
+            totals["total_load_kwh"] += dispatch["served_load_w"] * dt_h / 1000.0
             for key, source_key in (
                 ("pv_kwh", "pv_w"),
                 ("pv_self_consumption_kwh", "pv_self_consumption_w"),

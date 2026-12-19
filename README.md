@@ -272,6 +272,66 @@ python orchestrator.py
 python app.py "Explain the current state and the reasons in detail"
 ```
 
+### GROOT paired physical evaluation (2023)
+
+Run from the repository root. The first run fetches NASA POWER hourly data for
+Jeju and Da Nang into `netzero/results/{jeju,danang}.json`. Keep those files to
+reproduce the weather offline. Delete a cached response to refresh it.
+
+```bash
+python -m netzero.batch
+python -m netzero.batch --aux-w 60 10 110 --out netzero/results/groot_aux.csv
+python -m netzero.batch --annual --out netzero/results/groot_year.csv
+```
+
+The default `netzero/results/groot.csv` has 96 rows. One worker runs by default.
+Use `--workers 2` to run two groups concurrently. January and August each
+start from reset with seed 0. The annual option runs continuously. POWER uses
+T2M, RH2M, ALLSKY_SFC_SW_DWN and WS2M at 33.50 N 126.53 E and 16.05 N 108.20 E.
+The UTC download includes 31 December 2022 to cover the first local hours.
+Each of the 8,760 local hours supplies four decisions with the same weather.
+Forecasts persist current observations. The grid factors are annual averages.
+Jeju uses 0.4173 kg CO2e/kWh pending KPX data. Vietnam uses 0.6187 kg CO2/kWh
+for 2024 per 11232/BNNMT-BĐKH dated 2026-09-30.
+
+Filter `primary=True` for the 48 meeting cases. S1 uses the normal grid alone,
+S2 adds PV and storage, and S3 uses the same equipment with an assumed one-hour
+outage at 18:00 local every seven days starting on day one. The other rows
+allow matched power comparisons within each scenario. The normal-grid runs
+are shared across S1 and S2, so these rows are duplicates for statistical
+purposes. A is the thermostat and ours is controller D (learning with carbon
+weighting). Compare each controller pair within a site, crop, month, power
+source and auxiliary setting.
+
+Engineering assumptions for this evaluation:
+
+- The double PE greenhouse is 4 × 3 × 2.5 m with 8 m² cultivated. Walls and roof
+  cover 47 m². UA = 4 × 47 + 0.335 × 0.5 × 30 = 193.025 W/K. Device ratings
+  come from heated_rack with binary settings and continuous circulation and
+  aeration. Auxiliary demand is 10 W for controls plus 50 W for computing,
+  varied equally for both controllers.
+- In each window, size PV for 60% of A's normal-grid electricity using the
+  observed irradiance and outdoor temperature. Battery nameplate capacity
+  covers four mean-load hours plus one hour of rated pump demand (22 Wh).
+  The margin increases capacity without withholding charge from normal use.
+  Start at 10% SOC. SCR counts direct use and PV charging divided by generation.
+  SSR counts locally served electricity divided by requested electricity,
+  including unmet demand in the denominator. Empty ratios are undefined.
+- `in_range_rate` is the original five-variable fuzzy score. Numeric compliance
+  uses physical state every 15 minutes, crop targets from agreement 1.6,
+  flow and turbidity stable cores, daylight when irradiance is positive,
+  and the final DLI for each complete day. Lettuce has a 24 °C upper water
+  limit and a separate 20–24 °C fuzzy control band around 22 °C.
+  Zero canopy VPD estimates leaf wetness. The model has no wetness sensor.
+- Until a minimum compliance fraction is agreed, require all numeric targets
+  throughout the window, no basil danger threshold violation and no unmet load.
+  Both runs must pass for savings to appear. Empty savings mean no eligible
+  comparison. `safety_failures` and the per-variable rates explain failures.
+  Electricity includes auxiliary demand in `total_load_kwh` and `kwh_m2_day`.
+  `co2e_total_kg` and `co2_kg_m2_day` include grid and heating fuel emissions.
+  Fertilizer and embodied emissions are excluded. Historical simulated
+  percentages elsewhere in this README predate this evaluation.
+
 ### Net-zero experiments
 ```bash
 # 3 facilities × 3 controllers, 7 days

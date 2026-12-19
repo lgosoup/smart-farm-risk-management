@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Sequence
 
@@ -81,7 +81,7 @@ class WeatherGridScenario:
 
 
 def build_climate_scenario(
-    climate: Climate,
+    climate: Optional[Climate],
     *,
     grid: Optional[GridProfile] = None,
     days: int = 1,
@@ -96,9 +96,11 @@ def build_climate_scenario(
     forecast_horizon_steps: int = 32,
 ) -> WeatherGridScenario:
     """Build correlated weather from one climate trace; no featurewise sampling."""
-    steps_per_hour = 60 // decision_interval_minutes
     if decision_interval_minutes <= 0 or 60 % decision_interval_minutes:
         raise ValueError("decision interval must divide one hour for climate-profile adaptation")
+    steps_per_hour = 60 // decision_interval_minutes
+    if climate is None and hourly_weather is None:
+        raise ValueError("a climate or hourly weather is required")
     if days <= 0 or solar_peak_w_m2 < 0 or forecast_lead_steps < 0 or forecast_horizon_steps < forecast_lead_steps:
         raise ValueError("scenario length, solar peak, or forecast lead is invalid")
     total_steps = days * 24 * steps_per_hour
@@ -113,15 +115,14 @@ def build_climate_scenario(
         hour = elapsed_minutes // 60
         stamp = start + timedelta(minutes=elapsed_minutes)
         if hourly_weather is not None:
-            from dataclasses import replace
             weather.append(replace(hourly_weather[hour], timestamp=stamp.isoformat()))
         else:
             weather.append(WeatherPoint(
-            outdoor_temperature_c=climate.outdoor_temp(hour),
-            relative_humidity_pct=min(100.0, max(0.0, climate.humidity(hour))),
-            solar_w_m2=solar_peak_w_m2 * climate.sun(hour),
-            timestamp=stamp.isoformat(),
-        ))
+                outdoor_temperature_c=climate.outdoor_temp(hour),
+                relative_humidity_pct=min(100.0, max(0.0, climate.humidity(hour))),
+                solar_w_m2=solar_peak_w_m2 * climate.sun(hour),
+                timestamp=stamp.isoformat(),
+            ))
         if grid is not None:
             hour_of_day = hour % 24
             grid_points.append(GridPoint(

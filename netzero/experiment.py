@@ -31,7 +31,7 @@ from hydroponic_env.controller_adapters import (
     legacy_observation_values,
     make_decision_context,
 )
-from hydroponic_env.config import apply_sensor_stress, config_from_netzero_facility, config_to_dict
+from hydroponic_env.config import EnergyConfig, WeatherPoint, apply_sensor_stress, config_from_netzero_facility, config_to_dict
 from hydroponic_env.equipment_data import (
     DO_MIN_MG_L,
     DO_TARGET_SATURATION_FRACTION,
@@ -415,8 +415,8 @@ def run_physical_episode(
     aeration_scale: float = 1.0,
     sensor_bias: bool = True,
     sensor_stress: str = "none",
-    hourly_weather=None,
-    energy_config=None,
+    hourly_weather: Optional[Sequence[WeatherPoint]] = None,
+    energy_config: Optional[EnergyConfig] = None,
     water_temp_limit_c: Optional[float] = None,
 ) -> EpisodeResult:
     """Run a controller against the new substepped physical environment.
@@ -432,7 +432,8 @@ def run_physical_episode(
     step_minutes = 15
     steps_per_hour = 60 // step_minutes
     if water_temp_limit_c is None:
-        bounds = crop_model.profile.get("raw_growth_params", {}).get("water_temp_optimal")
+        raw = crop_model.profile.get("raw_growth_params", {})
+        bounds = raw.get("water_temp_range") or raw.get("water_temp_optimal")
         water_temp_limit_c = bounds[1] if bounds else WATER_TEMP_LIMIT_C
     crop_targets = dict(crop_model.optimal_ranges)
     crop_config = CropConfig(
@@ -683,11 +684,13 @@ def run_physical_episode(
         metrics.update(safety.metrics(totals["unmet_load_kwh"]))
     area = facility.raw.get("cultivation_area_m2")
     load = totals["total_load_kwh"]
+    requested = load + totals["unmet_load_kwh"]
+    local = max(0.0, load - totals["grid_import_kwh"])
     metrics.update(
-        kwh_m2_day=load/(area*days) if area else None,
-        co2_kg_m2_day=metrics["co2e_total_kg"]/(area*days) if area else None,
-        scr=totals["pv_self_consumption_kwh"]/totals["pv_kwh"] if totals["pv_kwh"] else None,
-        ssr=(load-totals["grid_import_kwh"])/load if load else None,
+        kwh_m2_day=load / (area * days) if area else None,
+        co2_kg_m2_day=metrics["co2e_total_kg"] / (area * days) if area else None,
+        scr=totals["pv_self_consumption_kwh"] / totals["pv_kwh"] if totals["pv_kwh"] else None,
+        ssr=local / requested if requested else None,
     )
     return EpisodeResult(
         facility=facility_name,
