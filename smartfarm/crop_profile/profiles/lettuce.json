@@ -6,54 +6,53 @@
   "growth_type": "cool_season_leafy",
   "edible_part": "leaf",
   "cultivation_mode": "hydro",
-
   "raw_growth_params": {
-    "air_temp_optimal": [15.0, 22.0],
-    "water_temp_optimal": null,
-    "ph_optimal": [5.5, 6.5],
-    "ec_vegetative": [0.8, 1.6]
+    "air_temp_optimal": [null, 24],
+    "air_temp_night": [null, 18],
+    "humidity_pct": [50, 70],
+    "water_temp_optimal": [null, 24],
+    "ph_optimal": [5.5, 6],
+    "ec_vegetative": [1.15, 1.5],
+    "do_mg_l": [4, null],
+    "dli": [12, 17]
   },
-
   "fuzzy_params": {
     "water_temperature": {
-      "매우낮음":    [-7.0, -2.0, 9.0, 13.0],
-      "낮음":        [8.0, 11.0, 14.5],
-      "안정(최적)":  [14.0, 15.0, 22.0, 23.0],
-      "경계(상승)":  [22.5, 25.5, 28.5],
-      "경고(고온)":  [27.0, 31.0, 35.0],
-      "위험(급고온)": [33.0, 37.0, 50.0, 55.0]
+      "매우낮음": [-2.0, 3.0, 14.0, 18.0],
+      "낮음": [13.0, 16.0, 19.5],
+      "안정(최적)": [19, 20, 24, 25],
+      "경계(상승)": [24.5, 27.5, 30.5],
+      "경고(고온)": [29.0, 33.0, 37.0],
+      "위험(급고온)": [35.0, 39.0, 52.0, 57.0]
     },
     "pH": {
-      "강산성(위험)":       [0.0, 0.0, 4.3, 4.9],
-      "약산성(경고–주의)":  [4.5, 5.0, 5.7],
-      "안정(최적)":         [5.5, 5.7, 6.3, 6.5],
-      "약알칼리(경고–주의)": [6.3, 7.0, 7.4],
-      "강알칼리(위험)":     [7.2, 7.7, 14.0, 14.5]
+      "강산성(위험)": [-0.2, -0.2, 4.1, 4.7],
+      "약산성(경고–주의)": [4.3, 4.8, 5.5],
+      "안정(최적)": [5.3, 5.5, 6, 6.2],
+      "약알칼리(경고–주의)": [6.0, 6.7, 7.1],
+      "강알칼리(위험)": [6.9, 7.4, 13.7, 14.2]
     },
     "EC_hydro": {
-      "매우낮음":      [0.0, 0.0, 0.24, 0.4],
-      "낮음":          [0.32, 0.56, 0.85],
-      "안정":          [0.8, 0.9, 1.5, 1.6],
-      "높음(경고)":    [1.55, 2.0, 2.4],
+      "매우낮음": [0.25, 0.25, 0.49, 0.65],
+      "낮음": [0.57, 0.81, 1.1],
+      "안정": [1.05, 1.15, 1.5, 1.6],
+      "높음(경고)": [1.55, 2.0, 2.4],
       "매우높음(위험)": [2.2, 2.8, 4.6, 5.6]
     }
   },
-
   "control_targets": {
-    "target_water_temp": 18.5,
-    "target_ph": 6.0,
-    "target_ec": 1.2,
+    "target_water_temp": 22,
+    "target_ph": 5.75,
+    "target_ec": 1.325,
     "target_flow_ratio": 1.0,
     "ec_mode": "hydro"
   },
-
   "rule_weights": {
     "R6_high_temp_low_flow": 1.15,
-    "R7_high_ec_low_flow":   1.0,
+    "R7_high_ec_low_flow": 1.0,
     "R8_low_flow_turbidity": 1.0,
     "R9_high_ec_flow_border": 1.0
   },
-
   "improvement_limits": {
     "water_temperature": 0.5,
     "pH": 0.15,
@@ -61,14 +60,12 @@
     "EC": 0.25,
     "turbidity": 1.5
   },
-
   "system_flags": {
     "root_oxygen_sensitivity": "medium",
     "root_disease_sensitivity": "medium",
     "heat_sensitivity": "high",
     "extra_rules": []
   },
-
   "sources": {
     "air_temp_optimal": [
       {
@@ -82,7 +79,7 @@
       {
         "source": "농촌진흥청 상추 수경재배 기술지 2023",
         "evidence": "상추 수경재배에서 양액 pH는 5.5–6.5 범위를 유지할 때 철분 및 망간의 흡수가 최적화된다.",
-        "confidence": 0.80,
+        "confidence": 0.8,
         "context": "hydroponic"
       }
     ],
@@ -95,9 +92,7 @@
       }
     ]
   },
-
   "fallbacks_used": [],
-
   "validation": {
     "passed_count": 3,
     "pending_count": 0,

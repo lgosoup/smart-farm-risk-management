@@ -50,7 +50,7 @@ def dispatch_power(
     import_for_load_w = min(max(0.0, net_load_w), import_cap)
     unmet_w = max(0.0, net_load_w - import_for_load_w)
     surplus_w = max(0.0, -net_load_w)
-    charge_w = min(charge_w, surplus_w + max(0.0, import_cap - import_for_load_w))
+    charge_w = min(charge_w, surplus_w)
     demand_after_charge_w = net_load_w + charge_w
     import_w = min(max(0.0, demand_after_charge_w), import_cap)
     unmet_w = max(0.0, demand_after_charge_w - import_w)

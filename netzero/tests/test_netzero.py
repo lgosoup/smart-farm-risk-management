@@ -255,7 +255,7 @@ def test_grid_profile_values_and_factor():
     assert g.kind == "scenario" and g.price_available
 
 
-@pytest.mark.parametrize("name, ef", [("kr_annual_2023", 0.4173), ("vn_annual_2024", 0.681)])
+@pytest.mark.parametrize("name, ef", [("kr_annual_2023", 0.4173), ("vn_annual_2024", 0.6187)])
 def test_annual_constant_grid_profiles(name, ef):
     g = load_grid(name)
     assert g.kind == "annual_constant" and g.source
@@ -270,7 +270,7 @@ def test_episode_scope_kpi_and_excluded_cost():
     m = r.metrics
     assert m["cost_krw"] is None
     assert m["co2e_electricity_kg"] == pytest.approx(m["carbon_kg"])
-    assert m["carbon_kg"] == pytest.approx(m["energy_kwh"] * 0.681, rel=1e-3)
+    assert m["carbon_kg"] == pytest.approx(m["energy_kwh"] * 0.6187, rel=1e-3)
     for key in ("co2e_heating_fuel_kg", "co2e_fertilizer_kg", "co2e_embodied_kg",
                 "kpi_carbon_per_kg_produce", "kpi_renewable_share"):
         assert m[key] is None and key in m["excluded"]

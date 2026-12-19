@@ -414,7 +414,7 @@ def run_physical_episode(
     aeration_scale: float = 1.0,
     sensor_bias: bool = True,
     sensor_stress: str = "none",
-    water_temp_limit_c: float = WATER_TEMP_LIMIT_C,
+    water_temp_limit_c: Optional[float] = None,
 ) -> EpisodeResult:
     """Run a controller against the new substepped physical environment.
 
@@ -428,6 +428,9 @@ def run_physical_episode(
     grid_profile = load_grid(grid)
     step_minutes = 15
     steps_per_hour = 60 // step_minutes
+    if water_temp_limit_c is None:
+        bounds = crop_model.profile.get("raw_growth_params", {}).get("water_temp_optimal")
+        water_temp_limit_c = bounds[1] if bounds else WATER_TEMP_LIMIT_C
     crop_targets = dict(crop_model.optimal_ranges)
     crop_config = CropConfig(
         crop_id=crop_model.crop,
@@ -883,8 +886,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     help="per-run sensor bias from datasheet accuracy; report both on and off")
     ap.add_argument("--sensor-stress", choices=("none",) + tuple(sorted(SENSOR_STRESS)), default="none",
                     help="sensor drift and dropout for stress scenarios")
-    ap.add_argument("--water-temp-limit", type=float, default=WATER_TEMP_LIMIT_C,
-                    help="water temperature limit for water_temp_over_limit_h (24 must-hold, 22 recommended, 20 sensitivity)")
+    ap.add_argument("--water-temp-limit", type=float, default=None,
+                    help="water temperature limit for water_temp_over_limit_h (default from crop profile)")
     ap.add_argument("--out", default=None, help="result JSON path (default: netzero/results/<timestamp>.json)")
     ap.add_argument("--no-series", action="store_true", help="omit hourly series from the JSON output")
     args = ap.parse_args(argv)

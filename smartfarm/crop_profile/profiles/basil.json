@@ -6,54 +6,53 @@
   "growth_type": "tropical_herb",
   "edible_part": "leaf",
   "cultivation_mode": "hydro",
-
   "raw_growth_params": {
-    "air_temp_optimal": [20.0, 25.0],
-    "water_temp_optimal": null,
-    "ph_optimal": [5.8, 6.5],
-    "ec_vegetative": [1.2, 1.8]
+    "air_temp_optimal": [24, 29],
+    "air_temp_night": [18, 24],
+    "humidity_pct": [55, 75],
+    "water_temp_optimal": [22, 27],
+    "ph_optimal": [5.5, 6.2],
+    "ec_vegetative": [1, 1.6],
+    "do_mg_l": [5, null],
+    "dli": [12, 17]
   },
-
   "fuzzy_params": {
     "water_temperature": {
-      "매우낮음":    [-2.0, 3.0, 14.0, 18.0],
-      "낮음":        [13.0, 16.0, 19.5],
-      "안정(최적)":  [19.0, 20.0, 25.0, 26.0],
-      "경계(상승)":  [25.5, 28.5, 31.5],
-      "경고(고온)":  [30.0, 34.0, 38.0],
-      "위험(급고온)": [36.0, 40.0, 53.0, 58.0]
+      "매우낮음": [0.0, 5.0, 16.0, 20.0],
+      "낮음": [15.0, 18.0, 21.5],
+      "안정(최적)": [21, 22, 27, 28],
+      "경계(상승)": [27.5, 30.5, 33.5],
+      "경고(고온)": [32.0, 36.0, 40.0],
+      "위험(급고온)": [38.0, 42.0, 55.0, 60.0]
     },
     "pH": {
-      "강산성(위험)":       [0.0, 0.0, 4.6, 5.2],
-      "약산성(경고–주의)":  [4.8, 5.3, 6.0],
-      "안정(최적)":         [5.8, 6.0, 6.3, 6.5],
-      "약알칼리(경고–주의)": [6.3, 7.0, 7.4],
-      "강알칼리(위험)":     [7.2, 7.7, 14.0, 14.5]
+      "강산성(위험)": [-0.5, -0.5, 4.1, 4.7],
+      "약산성(경고–주의)": [4.3, 4.8, 5.5],
+      "안정(최적)": [5.3, 5.5, 6.2, 6.4],
+      "약알칼리(경고–주의)": [6.2, 6.9, 7.3],
+      "강알칼리(위험)": [7.1, 7.6, 13.9, 14.4]
     },
     "EC_hydro": {
-      "매우낮음":      [0.0, 0.0, 0.36, 0.6],
-      "낮음":          [0.48, 0.84, 1.25],
-      "안정":          [1.2, 1.3, 1.7, 1.8],
-      "높음(경고)":    [1.75, 2.2, 2.6],
-      "매우높음(위험)": [2.4, 3.0, 4.8, 5.8]
+      "매우낮음": [-0.3, -0.3, 0.06, 0.3],
+      "낮음": [0.18, 0.54, 0.95],
+      "안정": [0.9, 1, 1.6, 1.7],
+      "높음(경고)": [1.65, 2.1, 2.5],
+      "매우높음(위험)": [2.3, 2.9, 4.7, 5.7]
     }
   },
-
   "control_targets": {
-    "target_water_temp": 22.5,
-    "target_ph": 6.15,
-    "target_ec": 1.5,
+    "target_water_temp": 24.5,
+    "target_ph": 5.85,
+    "target_ec": 1.3,
     "target_flow_ratio": 1.0,
     "ec_mode": "hydro"
   },
-
   "rule_weights": {
     "R6_high_temp_low_flow": 1.2,
-    "R7_high_ec_low_flow":   1.0,
+    "R7_high_ec_low_flow": 1.0,
     "R8_low_flow_turbidity": 1.0,
     "R9_high_ec_flow_border": 1.0
   },
-
   "improvement_limits": {
     "water_temperature": 0.5,
     "pH": 0.15,
@@ -61,14 +60,12 @@
     "EC": 0.25,
     "turbidity": 1.5
   },
-
   "system_flags": {
     "root_oxygen_sensitivity": "medium",
     "root_disease_sensitivity": "medium",
     "heat_sensitivity": "high",
     "extra_rules": []
   },
-
   "sources": {
     "air_temp_optimal": [
       {
@@ -82,7 +79,7 @@
       {
         "source": "농촌진흥청 수경재배 기술 매뉴얼 2022",
         "evidence": "바질 수경재배 시 양액의 pH는 5.8–6.5 범위로 유지한다.",
-        "confidence": 0.80,
+        "confidence": 0.8,
         "context": "hydroponic"
       }
     ],
@@ -95,15 +92,23 @@
       }
     ]
   },
-
   "fallbacks_used": [],
-
   "validation": {
     "passed_count": 3,
     "pending_count": 0,
     "rejected_count": 0,
-    "overall_confidence": 0.80,
+    "overall_confidence": 0.8,
     "pending": [],
     "rejected": []
+  },
+  "danger_limits": {
+    "air_day": [12, 35],
+    "air_night": [12, null],
+    "humidity_ge": 85,
+    "wet_hours_ge": 4,
+    "water_temperature": [null, 30],
+    "do": [4, null],
+    "pH": [5, 7],
+    "dli": [7, null]
   }
 }
