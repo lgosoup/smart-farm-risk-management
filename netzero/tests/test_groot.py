@@ -53,3 +53,11 @@ def test_basil_limits():
     check.record("dli",6.9,24)
     assert check.failures == {"water_temperature","dli"}
     assert check.stats["water_temperature_longest_h"] == 0.5
+
+
+def test_savings_gate():
+    from netzero.batch import savings
+    base = dict(safety_pass=True,numeric_in_range_rate=.9,kwh=10)
+    assert savings(base,dict(base,kwh=8),"kwh")==20
+    assert savings(base,dict(base,kwh=8,safety_pass=False),"kwh") is None
+    assert savings(base,dict(base,kwh=8,numeric_in_range_rate=.8),"kwh") is None

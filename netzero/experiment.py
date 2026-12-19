@@ -820,6 +820,9 @@ def summary_rows(results: Sequence[EpisodeResult]) -> List[Dict[str, object]]:
     for r in results:
         m = r.metrics
         b = base.get((r.facility, r.seed))
+        if b and not (m.get("safety_pass", True) and b.metrics.get("safety_pass", True)
+                      and m.get("numeric_in_range_rate", 1) >= b.metrics.get("numeric_in_range_rate", 1)):
+            b = None
         saving = None
         carbon_red = None
         if b is not None and b.metrics["energy_kwh"]:
