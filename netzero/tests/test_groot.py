@@ -210,3 +210,26 @@ def test_paired_layout(monkeypatch):
     assert len({r["pv_kwp"] for r in rows if r["label"].endswith("-pv")}) == 1
     assert all(kwargs["energy_config"].auxiliary_load_w == 60 for _, kwargs in calls)
     assert all(kwargs["scenario_events"] for _, kwargs in calls[4:])
+
+
+def test_flow_is_instantaneous_and_tracks_pump_degradation():
+    from dataclasses import replace
+
+    import pytest
+
+    from hydroponic_env.config import config_from_netzero_facility
+    from hydroponic_env.environment import HydroponicEnvironment
+    from netzero.facility import load_facility
+
+    cfg = config_from_netzero_facility(load_facility("evaluation_greenhouse"))
+    with pytest.raises(ValueError):
+        replace(cfg, flow_reference_l_min=0)
+    for ref in (10, 20):
+        env = HydroponicEnvironment(replace(cfg, flow_reference_l_min=ref))
+        env.reset()
+        for _ in range(4):
+            env.step({"main_pump": 15})
+            assert env.state.flow_ratio == pytest.approx(10 / ref)
+        env.degrade_device("main_pump", 0.5)
+        env.step({"main_pump": 15})
+        assert env.state.flow_ratio == pytest.approx(5 / ref)

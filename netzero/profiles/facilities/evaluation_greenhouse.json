@@ -3,6 +3,8 @@
   "name": "Evaluation hydroponic greenhouse",
   "description": "Assumed 4 x 3 x 2.5 m double PE greenhouse with 8 m2 cultivation, binary actuators and continuous circulation and aeration.",
   "cultivation_area_m2": 8,
+  "flow_reference_l_min": 10,
+  "flow_note": "Assumed nominal duty point, 10 L/min delivered at operating head. Replace both rates with calibration data.",
   "step_minutes": 60,
   "prior_thermal_coupling": 0.1,
   "envelope": {
@@ -86,6 +88,7 @@
     },
     {
       "id": "main_pump",
+      "flow_l_min": 10,
       "name": "메인 순환펌프",
       "type": "circulation_pump",
       "functions": [

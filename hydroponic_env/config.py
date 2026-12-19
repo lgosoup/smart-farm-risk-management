@@ -380,6 +380,7 @@ class EnvironmentConfig:
     initial_air_temperature_c: float = 25.0
     initial_water_temperature_c: float = 22.0
     initial_flow_ratio: float = 1.0
+    flow_reference_l_min: Optional[float] = None
     initial_auxiliary_sensors: Mapping[str, float] = field(
         default_factory=lambda: {"pH": 6.15, "EC": 1.5, "turbidity": 0.5}
     )
@@ -418,6 +419,10 @@ class EnvironmentConfig:
     def __post_init__(self) -> None:
         if not self.facility_id:
             raise ValueError("facility_id is required")
+        if self.flow_reference_l_min is not None and (
+            not math.isfinite(self.flow_reference_l_min) or self.flow_reference_l_min <= 0
+        ):
+            raise ValueError("flow_reference_l_min must be positive")
         if self.decision_interval_minutes <= 0 or self.physics_step_minutes <= 0:
             raise ValueError("decision and physics intervals must be positive")
         if self.thermal_capacity_air_j_k <= 0:
@@ -621,6 +626,7 @@ def config_from_netzero_facility(
     raw_devices = {str(d.get("id")): d for d in (facility.raw.get("devices") or []) if isinstance(d, Mapping)}
     envelope = facility.raw.get("envelope") if isinstance(facility.raw.get("envelope"), Mapping) else None
     volume_m3 = float(envelope["volume_m3"]) if envelope else None
+    reference = facility.raw.get("flow_reference_l_min")
     ratio = decision_interval_minutes / facility.step_minutes
     equipment = []
     oxygen_transfer: Dict[str, float] = {}
@@ -646,6 +652,12 @@ def config_from_netzero_facility(
         if "oxygen_supply" in device.functions:
             oxygen_transfer[device.id] = ed.aerator_kla_per_hour(device.power_w, res_capacity_l, aeration_scale)
         if device.type == "circulation_pump":
+            if reference is not None:
+                rate = float(raw_devices[device.id]["flow_l_min"])
+                if not math.isfinite(rate) or rate <= 0:
+                    raise ValueError("pump flow_l_min must be positive")
+                effects.pop("flow_delta_per_hour", None)
+                effects["flow_l_min"] = rate
             physical.setdefault("waste_heat_target", "water")  # submersible pump heat ends up in the water
         kwargs = dict(
             equipment_id=device.id,
@@ -696,6 +708,7 @@ def config_from_netzero_facility(
         physics_step_minutes=physics_step_minutes,
         reservoir=res,
         equipment=tuple(equipment),
+        flow_reference_l_min=float(reference) if reference is not None else None,
         initial_air_temperature_c=25.0,
         initial_water_temperature_c=22.0,
         thermal_capacity_air_j_k=air_capacity,

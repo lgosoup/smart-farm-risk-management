@@ -88,6 +88,12 @@ class HydroponicEnvironment:
             actuator_on_seconds={item.equipment_id: 0.0 for item in self.config.equipment},
             actuator_off_seconds={item.equipment_id: item.min_off_seconds for item in self.config.equipment},
         )
+        if self.config.flow_reference_l_min is not None:
+            # A continuously running circulation loop is already primed at reset.
+            for item in self.config.equipment:
+                if "flow_l_min" in item.effects_per_hour_at_full_output and item.available:
+                    self.state.actuator_output[item.equipment_id] = item.min_level / item.max_level
+            self.state.flow_ratio = self._flow_ratio(self.config.equipment, self.state.actuator_output)
         observation = self._observe(weather or self.config.default_weather)
         return observation, {"seed": seed, "facility_id": self.config.facility_id}
 
@@ -509,6 +515,13 @@ class HydroponicEnvironment:
             outputs[equipment_id] = state.actuator_output[equipment_id]
         return outputs
 
+    def _flow_ratio(self, devices, outputs):
+        delivered = sum(
+            item.effects_per_hour_at_full_output.get("flow_l_min", 0.0) * outputs[item.equipment_id]
+            for item in devices
+        )
+        return delivered / self.config.flow_reference_l_min
+
     def _advance_physics(
         self,
         weather: WeatherPoint,
@@ -570,6 +583,9 @@ class HydroponicEnvironment:
         else:
             state.water_temperature_c += water_source_w * dt_seconds / c_water
 
+        if self.config.flow_reference_l_min is not None:
+            state.flow_ratio = self._flow_ratio(equipment.values(), outputs)
+            return
         dflow = -self.config.flow_decay_per_hour * (state.flow_ratio - self.config.flow_floor_ratio) * dt_hours
         dflow += sum(item.effects_per_hour_at_full_output.get("flow_delta_per_hour", 0.0) * outputs[equipment_id] * dt_hours
                      for equipment_id, item in equipment.items())
