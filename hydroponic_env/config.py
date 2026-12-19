@@ -381,6 +381,7 @@ class EnvironmentConfig:
     initial_water_temperature_c: float = 22.0
     initial_flow_ratio: float = 1.0
     flow_reference_l_min: Optional[float] = None
+    essential_ids: Tuple[str, ...] = ()
     initial_auxiliary_sensors: Mapping[str, float] = field(
         default_factory=lambda: {"pH": 6.15, "EC": 1.5, "turbidity": 0.5}
     )
@@ -709,6 +710,7 @@ def config_from_netzero_facility(
         reservoir=res,
         equipment=tuple(equipment),
         flow_reference_l_min=float(reference) if reference is not None else None,
+        essential_ids=tuple(d.id for d in facility.devices if d.type in ("circulation_pump", "aerator")),
         initial_air_temperature_c=25.0,
         initial_water_temperature_c=22.0,
         thermal_capacity_air_j_k=air_capacity,

@@ -206,6 +206,7 @@ class HydroponicEnvironment:
             "cost": 0.0,
             "pv_curtailment_kwh": 0.0,
             "unmet_load_kwh": 0.0,
+            "essential_unmet_kwh": 0.0,
             "condensate_kg": 0.0,
             "fuel_kwh": 0.0,
             "fuel_co2_kg": 0.0,
@@ -236,6 +237,11 @@ class HydroponicEnvironment:
             device_service_w = max(0.0, dispatch["served_load_w"] - self.config.energy.auxiliary_load_w)
             service_fraction = min(1.0, device_service_w / load_w) if load_w > 0 else 1.0
             if service_fraction < 1.0:
+                # Measure curtailed pump power without changing load allocation.
+                for key in self.config.essential_ids:
+                    before = self._device_power_w(equipment[key], outputs[key], active_weather)
+                    after = self._device_power_w(equipment[key], outputs[key] * service_fraction, active_weather)
+                    totals["essential_unmet_kwh"] += max(0.0, before - after) * dt_seconds / 3.6e6
                 outputs = {equipment_id: output * service_fraction for equipment_id, output in outputs.items()}
                 for equipment_id, output in outputs.items():
                     state.actuator_output[equipment_id] = output

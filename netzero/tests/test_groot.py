@@ -82,7 +82,9 @@ def test_savings_gate():
     base = {"safety_pass": True, "numeric_in_range_rate": 0.9, "kwh": 10}
     assert savings(base, dict(base, kwh=8), "kwh") == 20
     assert savings(base, dict(base, kwh=8, safety_pass=False), "kwh") is None
-    assert savings(base, dict(base, kwh=8, numeric_in_range_rate=0.8), "kwh") is None
+    # Joint overlap is descriptive when both runs pass every configured threshold.
+    assert savings(base, dict(base, kwh=8, numeric_in_range_rate=0.8), "kwh") == 20
+    assert savings(dict(base, safety_pass=False), dict(base, kwh=8), "kwh") is None
 
 
 def test_greenhouse_load_and_limits():
@@ -202,7 +204,11 @@ def test_paired_layout(monkeypatch):
         )
 
     monkeypatch.setattr(batch, "run_physical_episode", episode)
-    rows = batch.group(("jeju", "lettuce", 0, "evaluation_greenhouse", 60, None))
+    policy = batch.SafetyPolicy(0.95, 0.25, "essential")
+    rows = batch.group(
+        ("jeju", "lettuce", 0, "evaluation_greenhouse", 60, None), policy
+    )
+    assert all(kwargs["safety_policy"] == policy for _, kwargs in calls)
     assert len(calls) == 8
     assert len(rows) == 12
     assert sum(r["primary"] for r in rows) == 6
@@ -233,3 +239,77 @@ def test_flow_is_instantaneous_and_tracks_pump_degradation():
         env.degrade_device("main_pump", 0.5)
         env.step({"main_pump": 15})
         assert env.state.flow_ratio == pytest.approx(5 / ref)
+
+
+def test_policy_options_and_hazard_overlap():
+    import argparse
+    from types import SimpleNamespace
+
+    import pytest
+
+    from hydroponic_env.rootzone import humidity_ratio_from_rh
+    from netzero.fuzzy import get_crop_model
+    from netzero.safety import Safety, SafetyPolicy, add_safety_options
+
+    parser = argparse.ArgumentParser()
+    add_safety_options(parser)
+    defaults = SafetyPolicy.from_args(parser.parse_args([]))
+    assert defaults == SafetyPolicy(1, 0, "all")
+    policy = SafetyPolicy.from_args(
+        parser.parse_args(
+            [
+                "--minimum-rate",
+                "0.95",
+                "--allowed-danger-h",
+                "0.25",
+                "--unmet-scope",
+                "essential",
+            ]
+        )
+    )
+    for bad in (-1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            SafetyPolicy(allowed_danger_h=bad)
+    for settings in [policy, defaults, SafetyPolicy(0.95, 0), SafetyPolicy(0.96, 0.25)]:
+        check = Safety(get_crop_model("basil"), settings)
+        state = SimpleNamespace(
+            air_temperature_c=25,
+            canopy_temperature_c=25,
+            air_humidity_ratio_kg_kg=humidity_ratio_from_rh(25, 65, 101.325),
+            dissolved_oxygen_mg_l=6,
+        )
+        for _ in range(19):
+            check.step(state, {"water_temperature": 25}, 101.325, True, False, 0.25)
+        state.dissolved_oxygen_mg_l = 3
+        check.step(state, {"water_temperature": 31}, 101.325, True, False, 0.25)
+        m = check.metrics(0)
+        assert m["crop_danger_h"] == 0.25
+        assert m["safety_pass"] == (settings == policy)
+        assert m["minimum_rate"] == settings.minimum_rate
+        assert m["allowed_danger_h"] == settings.allowed_danger_h
+        assert m["unmet_scope"] == settings.unmet_scope
+        assert check.metrics(1, 0)["safety_pass"] == (settings == policy)
+        assert not check.metrics(1, 0.01)["safety_pass"]
+
+
+def test_essential_load_accounting():
+    from dataclasses import replace
+
+    import pytest
+
+    from hydroponic_env.config import config_from_netzero_facility
+    from hydroponic_env.environment import HydroponicEnvironment
+    from netzero.facility import load_facility
+
+    cfg = config_from_netzero_facility(load_facility("evaluation_greenhouse"))
+    cfg = replace(
+        cfg, energy=EnergyConfig(auxiliary_load_w=60, grid_available_fraction=0)
+    )
+    env = HydroponicEnvironment(cfg)
+    env.reset()
+    resources = env.step({"main_pump": 15, "oxygen_pump": 15}).info["resources"]
+    assert resources["essential_unmet_kwh"] == pytest.approx(
+        resources["unmet_load_kwh"] - 0.015
+    )
+    assert resources["unmet_load_kwh"] > resources["essential_unmet_kwh"]
+    assert env.state.flow_ratio == 0

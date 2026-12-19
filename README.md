@@ -323,14 +323,36 @@ Engineering assumptions for this evaluation:
   and the final DLI for each complete day. Lettuce has a 24 °C upper water
   limit and a separate 20–24 °C fuzzy control band around 22 °C.
   Zero canopy VPD estimates leaf wetness. The model has no wetness sensor.
-- Until a minimum compliance fraction is agreed, require all numeric targets
-  throughout the window, no basil danger threshold violation and no unmet load.
-  Both runs must pass for savings to appear. Empty savings mean no eligible
-  comparison. `safety_failures` and the per-variable rates explain failures.
+- Flow ratio uses delivered pump flow divided by reference flow when the
+  facility supplies both rates. The evaluation profile assumes 10 L/min for
+  each at nominal duty. Replace both values with calibrated measurements.
+  Actuator output and degradation scale delivery. Other facilities retain
+  their original flow dynamics.
+- Both runs must pass the selected policy for savings to appear.
+  `safety_failures` and per-variable rates explain failures.
   Electricity includes auxiliary demand in `total_load_kwh` and `kwh_m2_day`.
   `co2e_total_kg` and `co2_kg_m2_day` include grid and heating fuel emissions.
   Fertilizer and embodied emissions are excluded. Historical simulated
   percentages elsewhere in this README predate this evaluation.
+
+#### Configurable safety policy
+
+Both `netzero.batch` and physical `netzero.experiment` accept these options.
+Defaults preserve the strict policy. The experiment team selects the values.
+
+| Option | Default | CSV column and meaning |
+|---|---|---|
+| `--minimum-rate` | 1.0 | `minimum_rate` is the minimum fraction for each observed variable, from 0 to 1. For example, 0.95 means 95%. |
+| `--allowed-danger-h` | 0 | `allowed_danger_h` is the inclusive limit in hours per episode. |
+| `--unmet-scope` | all | `unmet_scope` checks either `all` demand or `essential` circulation and aeration only. |
+
+The model counts simultaneous hazards once in `crop_danger_h`. An unsafe DLI
+covers the local day. A wetness hazard starts at the first sample reaching
+the profile duration threshold. Only declared crop danger limits apply.
+`crop_hazards` records observed hazards even within the time allowance.
+`numeric_in_range_rate` reports joint compliance separately.
+Both `unmet_load_kwh` and `essential_unmet_kwh` are reported regardless of
+the policy. Selecting essential loads leaves dispatch unchanged.
 
 ### Net-zero experiments
 ```bash

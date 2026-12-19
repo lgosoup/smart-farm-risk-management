@@ -1,6 +1,8 @@
 """Numeric compliance at decision boundaries, separate from fuzzy membership."""
 
+import math
 from collections import defaultdict
+from dataclasses import dataclass
 
 from hydroponic_env.rootzone import relative_humidity_pct, vapor_pressure_deficit_kpa
 
@@ -10,8 +12,54 @@ def deviation(x, bounds):
     return max(0, lo - x if lo is not None else 0, x - hi if hi is not None else 0)
 
 
+@dataclass(frozen=True)
+class SafetyPolicy:
+    minimum_rate: float = 1.0
+    allowed_danger_h: float = 0.0
+    unmet_scope: str = "all"
+
+    def __post_init__(self):
+        if not 0 <= self.minimum_rate <= 1:
+            raise ValueError("minimum_rate must be in [0, 1]")
+        if not math.isfinite(self.allowed_danger_h) or self.allowed_danger_h < 0:
+            raise ValueError("allowed_danger_h must be finite and nonnegative")
+        if self.unmet_scope not in {"all", "essential"}:
+            raise ValueError("unmet_scope must be all or essential")
+
+    @classmethod
+    def from_args(cls, args):
+        return cls(args.minimum_rate, args.allowed_danger_h, args.unmet_scope)
+
+
+DEFAULT_POLICY = SafetyPolicy()
+
+
+def add_safety_options(parser):
+    parser.add_argument(
+        "--minimum-rate",
+        type=float,
+        default=1.0,
+        help="minimum fraction for each target",
+    )
+    parser.add_argument(
+        "--allowed-danger-h",
+        type=float,
+        default=0.0,
+        help="maximum hours with any crop hazard",
+    )
+    parser.add_argument(
+        "--unmet-scope",
+        choices=("all", "essential"),
+        default="all",
+        help="count all unmet loads or just circulation and aeration",
+    )
+
+
 class Safety:
-    def __init__(self, crop):
+    def __init__(self, crop, policy=DEFAULT_POLICY):
+        self.policy = policy
+        self.danger_h = self.today_danger_h = 0.0
+        self.active = set()
         raw = crop.profile["raw_growth_params"]
         self.bounds = dict(crop.optimal_ranges)
         self.bounds.update(
@@ -38,10 +86,12 @@ class Safety:
         for suffix, x in [("_max_deviation", delta), ("_longest_h", self.run[name])]:
             self.stats[name + suffix] = max(self.stats[name + suffix], x)
         if name in self.limits and deviation(value, self.limits[name]):
+            self.active.add(name)
             self.failures.add(name)
         return delta == 0
 
     def step(self, state, values, pressure, daylight, end_day, hours):
+        self.active.clear()
         rh = relative_humidity_pct(
             state.air_temperature_c, state.air_humidity_ratio_kg_kg, pressure
         )
@@ -54,8 +104,10 @@ class Safety:
         self.wet = self.wet + hours if wet else 0
         if self.limits:
             if rh >= self.limits["humidity_ge"]:
+                self.active.add("humidity")
                 self.failures.add("humidity")
             if self.wet >= self.limits["wet_hours_ge"]:
+                self.active.add("wet")
                 self.failures.add("wet")
         air = "air_day" if daylight else "air_night"
         self.run["air_night" if daylight else "air_day"] = 0
@@ -64,24 +116,41 @@ class Safety:
         ok = [self.record(k, v, hours) for k, v in readings.items()]
         self.today += hours if all(ok) else 0
         self.hours += hours
+        # Concurrent hazards count once. A failed daily light limit covers the day.
+        if self.active:
+            self.today_danger_h += hours
         if end_day:
             if self.record("dli", state.daily_dli_mol_m2, 24):
                 self.good += self.today
-            self.today = 0
+            self.danger_h += 24 if "dli" in self.active else self.today_danger_h
+            self.today = self.today_danger_h = 0
 
-    def metrics(self, unmet):
+    def metrics(self, unmet, essential=0.0):
+        policy = self.policy
+        failures = set()
         for k in self.bounds:
-            h = self.stats[k + "_hours"]
-            self.stats[k + "_rate"] = (
-                1 - self.stats[k + "_outside_h"] / h if h else None
-            )
-        if self.good < self.hours:
-            self.failures.add("outside_target")
-        if unmet > 1e-9:
-            self.failures.add("unmet_load")
+            hours = self.stats[k + "_hours"]
+            rate = 1 - self.stats[k + "_outside_h"] / hours if hours else None
+            self.stats[k + "_rate"] = rate
+            if rate is not None and rate < policy.minimum_rate:
+                failures.add("outside_" + k)
+        danger = self.danger_h + self.today_danger_h
+        if danger > policy.allowed_danger_h:
+            failures.update(self.failures)
+        if policy.unmet_scope == "essential":
+            if essential > 1e-9:
+                failures.add("essential_unmet")
+        elif unmet > 1e-9:
+            failures.add("unmet_load")
         return dict(
             self.stats,
             numeric_in_range_rate=self.good / self.hours,
-            safety_pass=not self.failures,
-            safety_failures="|".join(sorted(self.failures)),
+            minimum_rate=policy.minimum_rate,
+            allowed_danger_h=policy.allowed_danger_h,
+            unmet_scope=policy.unmet_scope,
+            essential_unmet_kwh=essential,
+            crop_danger_h=danger,
+            crop_hazards="|".join(sorted(self.failures)),
+            safety_pass=not failures,
+            safety_failures="|".join(sorted(failures)),
         )

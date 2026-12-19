@@ -41,7 +41,7 @@ from hydroponic_env.equipment_data import (
     do_saturation_mg_l,
 )
 from hydroponic_env.metrics import paired_seed_differences, summarize_samples
-from .safety import Safety
+from .safety import DEFAULT_POLICY, Safety, SafetyPolicy, add_safety_options
 from hydroponic_env.scenarios import ScenarioEvent, WeatherGridScenario, build_climate_scenario
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
@@ -415,6 +415,7 @@ def run_physical_episode(
     aeration_scale: float = 1.0,
     sensor_bias: bool = True,
     sensor_stress: str = "none",
+    safety_policy: SafetyPolicy = DEFAULT_POLICY,
     hourly_weather: Optional[Sequence[WeatherPoint]] = None,
     energy_config: Optional[EnergyConfig] = None,
     water_temp_limit_c: Optional[float] = None,
@@ -499,7 +500,7 @@ def run_physical_episode(
         crop_id=crop_model.crop,
         decision_interval_seconds=step_minutes * 60,
     ))
-    safety = Safety(crop_model) if crop in ("lettuce", "basil") else None
+    safety = Safety(crop_model, safety_policy) if crop in ("lettuce", "basil") else None
     total_steps = len(scenario.weather)
     observation_frame = environment_adapter.reset(
         seed=seed,
@@ -517,7 +518,7 @@ def run_physical_episode(
     totals = {key: 0.0 for key in (
         "device_load_kwh", "total_load_kwh", "grid_import_kwh", "grid_export_kwh", "pv_kwh",
         "pv_self_consumption_kwh", "carbon_kg", "cost", "unmet_load_kwh", "water_in_l",
-        "water_out_l", "battery_throughput_kwh", "fuel_kwh", "fuel_co2_kg",
+        "water_out_l", "essential_unmet_kwh", "battery_throughput_kwh", "fuel_kwh", "fuel_co2_kg",
     )}
     has_fuel = any(item.fuel_efficiency is not None for item in config.equipment)
     do_below_min_steps = do_below_target_steps = water_over_limit_steps = 0
@@ -681,7 +682,7 @@ def run_physical_episode(
         heating_fuel_kg=totals["fuel_co2_kg"] if has_fuel else None,
     ))
     if safety:
-        metrics.update(safety.metrics(totals["unmet_load_kwh"]))
+        metrics.update(safety.metrics(totals["unmet_load_kwh"], totals["essential_unmet_kwh"]))
     area = facility.raw.get("cultivation_area_m2")
     load = totals["total_load_kwh"]
     requested = load + totals["unmet_load_kwh"]
@@ -823,8 +824,7 @@ def summary_rows(results: Sequence[EpisodeResult]) -> List[Dict[str, object]]:
     for r in results:
         m = r.metrics
         b = base.get((r.facility, r.seed))
-        if b and not (m.get("safety_pass", True) and b.metrics.get("safety_pass", True)
-                      and m.get("numeric_in_range_rate", 1) >= b.metrics.get("numeric_in_range_rate", 1)):
+        if b and not (m.get("safety_pass", True) and b.metrics.get("safety_pass", True)):
             b = None
         saving = None
         carbon_red = None
@@ -912,6 +912,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     help="per-run sensor bias from datasheet accuracy; report both on and off")
     ap.add_argument("--sensor-stress", choices=("none",) + tuple(sorted(SENSOR_STRESS)), default="none",
                     help="sensor drift and dropout for stress scenarios")
+    add_safety_options(ap)
     ap.add_argument("--water-temp-limit", type=float, default=None,
                     help="water temperature limit for water_temp_over_limit_h (default from crop profile)")
     ap.add_argument("--out", default=None, help="result JSON path (default: netzero/results/<timestamp>.json)")
@@ -973,6 +974,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             sensor_bias=args.sensor_bias == "on",
             sensor_stress=args.sensor_stress,
             water_temp_limit_c=args.water_temp_limit,
+            safety_policy=SafetyPolicy.from_args(args),
         )
 
     if args.environment == "legacy":

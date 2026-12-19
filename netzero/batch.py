@@ -4,6 +4,7 @@ import argparse
 import csv
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
+from functools import partial
 from itertools import product
 from pathlib import Path
 
@@ -14,17 +15,16 @@ from hydroponic_env.scenarios import ScenarioEvent
 from .experiment import run_physical_episode
 from .facility import load_facility
 from .power import SITES, load_power
+from .safety import DEFAULT_POLICY, SafetyPolicy, add_safety_options
 
 
 def savings(base, candidate, key):
     if not (base["safety_pass"] and candidate["safety_pass"] and base[key]):
         return None
-    if candidate["numeric_in_range_rate"] < base["numeric_in_range_rate"]:
-        return None
     return 100 * (base[key] - candidate[key]) / base[key]
 
 
-def group(job):
+def group(job, policy=DEFAULT_POLICY):
     site, crop, month, facility, aux, directory = job
     weather = load_power(site, directory)
     if month:
@@ -49,6 +49,7 @@ def group(job):
             with_trace=False,
             energy_config=supply,
             scenario_events=events,
+            safety_policy=policy,
         )
         return result.metrics
 
@@ -118,7 +119,9 @@ def main():
     )
     parser.add_argument("--out", type=Path, default=Path("netzero/results/groot.csv"))
     directory = Path("netzero/results")
+    add_safety_options(parser)
     args = parser.parse_args()
+    policy = SafetyPolicy.from_args(args)
     if args.workers < 1 or any(w < 0 for w in args.aux_w):
         parser.error("workers must be positive and auxiliary watts nonnegative")
     for site in SITES:
@@ -138,7 +141,7 @@ def main():
         ProcessPoolExecutor(args.workers) as pool,
         args.out.open("w", encoding="utf-8-sig", newline="") as f,
     ):
-        for i, rows in enumerate(pool.map(group, jobs)):
+        for i, rows in enumerate(pool.map(partial(group, policy=policy), jobs)):
             if i == 0:
                 writer = csv.DictWriter(f, fieldnames=rows[0].keys())
                 writer.writeheader()
