@@ -414,6 +414,7 @@ def run_physical_episode(
     aeration_scale: float = 1.0,
     sensor_bias: bool = True,
     sensor_stress: str = "none",
+    hourly_weather=None,
     energy_config=None,
     water_temp_limit_c: Optional[float] = None,
 ) -> EpisodeResult:
@@ -425,7 +426,7 @@ def run_physical_episode(
     t0 = time.time()
     facility = load_facility(facility_name)
     crop_model = get_crop_model(crop)
-    clim = load_climate(climate, seed=seed)
+    clim = None if hourly_weather is not None else load_climate(climate, seed=seed)
     grid_profile = load_grid(grid)
     step_minutes = 15
     steps_per_hour = 60 // step_minutes
@@ -470,6 +471,7 @@ def run_physical_episode(
         solar_peak_w_m2=solar_peak_w_m2,
         site_id=facility.facility_id,
         season=climate,
+        hourly_weather=hourly_weather,
         events=scenario_events,
     )
     config = replace(config, grid_profile=scenario.grid)

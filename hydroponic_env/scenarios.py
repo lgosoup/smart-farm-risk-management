@@ -91,6 +91,7 @@ def build_climate_scenario(
     season: str = "unspecified",
     events: Sequence[ScenarioEvent] = (),
     start: datetime = datetime(2026, 1, 1, tzinfo=timezone.utc),
+    hourly_weather: Optional[Sequence[WeatherPoint]] = None,
     forecast_lead_steps: int = 4,
     forecast_horizon_steps: int = 32,
 ) -> WeatherGridScenario:
@@ -101,13 +102,21 @@ def build_climate_scenario(
     if days <= 0 or solar_peak_w_m2 < 0 or forecast_lead_steps < 0 or forecast_horizon_steps < forecast_lead_steps:
         raise ValueError("scenario length, solar peak, or forecast lead is invalid")
     total_steps = days * 24 * steps_per_hour
+    if hourly_weather is not None:
+        if len(hourly_weather) != 24 * days:
+            raise ValueError("weather window must contain complete days")
+        start = datetime.fromisoformat(hourly_weather[0].timestamp)
     weather = []
     grid_points = []
     for step in range(total_steps):
         elapsed_minutes = step * decision_interval_minutes
         hour = elapsed_minutes // 60
         stamp = start + timedelta(minutes=elapsed_minutes)
-        weather.append(WeatherPoint(
+        if hourly_weather is not None:
+            from dataclasses import replace
+            weather.append(replace(hourly_weather[hour], timestamp=stamp.isoformat()))
+        else:
+            weather.append(WeatherPoint(
             outdoor_temperature_c=climate.outdoor_temp(hour),
             relative_humidity_pct=min(100.0, max(0.0, climate.humidity(hour))),
             solar_w_m2=solar_peak_w_m2 * climate.sun(hour),
@@ -121,7 +130,8 @@ def build_climate_scenario(
                 carbon_kg_per_kwh=grid.ef(hour_of_day),
             ))
     forecasts = []
-    for issued_at in range(total_steps):
+    # Historical observations are not forecasts. Controller views persist the current reading.
+    for issued_at in range(total_steps if hourly_weather is None else 0):
         first_valid = min(total_steps - 1, issued_at + forecast_lead_steps)
         last_valid = min(total_steps - 1, issued_at + forecast_horizon_steps)
         for valid_at in range(first_valid, last_valid + 1):
@@ -135,12 +145,12 @@ def build_climate_scenario(
                 grid=forecast_grid,
             ))
     return WeatherGridScenario(
-        scenario_id=f"{climate.climate_id}:{season}:{days}d",
+        scenario_id=f"{season if hourly_weather is not None else climate.climate_id}:{season}:{days}d",
         site_id=site_id,
         season=season,
         weather=tuple(weather),
         grid=tuple(grid_points),
         forecasts=tuple(forecasts),
         events=tuple(sorted(events, key=lambda event: event.step)),
-        notes="Weather variables are sampled together from the same climate trajectory; forecast records are perfect-profile references, not forecast-error calibrated.",
+        notes="NASA POWER hourly, persistence forecasts" if hourly_weather is not None else "Weather variables are sampled together from the same climate trajectory; forecast records are perfect-profile references, not forecast-error calibrated.",
     )

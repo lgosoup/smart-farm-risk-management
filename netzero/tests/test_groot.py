@@ -22,3 +22,22 @@ def test_automatic_storage():
     night = dispatch_power(weather=WeatherPoint(), battery_soc=day["battery_soc"], **args)
     assert night["battery_discharge_w"] == 300
     assert night["grid_import_w"] == 0
+
+
+def test_local_calendar_and_gap():
+    import pytest
+    from datetime import datetime, timedelta
+    from netzero.power import parse_power, FIELDS
+    start = datetime(2022,12,31,15)
+    values = {(start+timedelta(hours=i)).strftime("%Y%m%d%H"):1 for i in range(8762)}
+    data = {"header":{"time_standard":"UTC","fill_value":-999},
+            "parameters":{FIELDS[2]:{"units":"Wh/m^2"}},
+            "properties":{"parameter":dict.fromkeys(FIELDS,values)}}
+    for offset in [7,9]:
+        rows = parse_power(data,offset)
+        assert len(rows)==8760
+        assert rows[0].timestamp == f"2023-01-01T00:00:00+0{offset}:00"
+        assert rows[-1].timestamp.startswith("2023-12-31T23")
+    del values["2022123115"]
+    with pytest.raises(ValueError):
+        parse_power(data,9)
