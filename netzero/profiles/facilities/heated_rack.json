@@ -2,6 +2,7 @@
   "facility_id": "heated_rack",
   "name": "난방 가능한 소형 수경 랙 (임시 시설)",
   "description": "제주 겨울 난방 비교용 임시 시설. small_rack에서 펠티어를 빼고 히트펌프(냉난방)와 경유 백업 온풍기를 넣었다. 외피(envelope) 크기는 평가 대상(1번) 확정 전 임시값이다. fuel_heater의 power_w는 연료 투입 전력(열출력/효율)으로, 최적화기가 연료 사용을 에너지 비용으로 보게 하려는 값이다. 물리 시뮬레이터는 이 장비를 연료로 계산하고 전기는 버너·송풍기 보조 전력만 센다.",
+  "cultivation_area_m2": 4,
   "step_minutes": 60,
   "prior_thermal_coupling": 0.1,
   "envelope": {

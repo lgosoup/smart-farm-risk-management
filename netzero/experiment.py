@@ -41,6 +41,7 @@ from hydroponic_env.equipment_data import (
     do_saturation_mg_l,
 )
 from hydroponic_env.metrics import paired_seed_differences, summarize_samples
+from .safety import Safety
 from hydroponic_env.scenarios import ScenarioEvent, WeatherGridScenario, build_climate_scenario
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
@@ -497,6 +498,7 @@ def run_physical_episode(
         crop_id=crop_model.crop,
         decision_interval_seconds=step_minutes * 60,
     ))
+    safety = Safety(crop_model) if crop in ("lettuce", "basil") else None
     total_steps = len(scenario.weather)
     observation_frame = environment_adapter.reset(
         seed=seed,
@@ -584,6 +586,10 @@ def run_physical_episode(
             "flow_ratio": state.flow_ratio,
             "turbidity": state.auxiliary_sensors.get("turbidity", 0.0),
         }
+        if safety:
+            safety.step(state, crop_state, config.air_pressure_kpa,
+                        scenario.weather_at(step).solar_w_m2 > 0,
+                        (step+1) % (24*steps_per_hour) == 0, 1/steps_per_hour)
         evaluation = crop_model.evaluate(crop_state)
         in_range += int(crop_model.in_optimal_range(evaluation))
         do_below_min_steps += int(state.dissolved_oxygen_mg_l < DO_MIN_MG_L)
@@ -673,6 +679,16 @@ def run_physical_episode(
         nutrient_ml=None, drain_water_l=totals["water_out_l"],
         heating_fuel_kg=totals["fuel_co2_kg"] if has_fuel else None,
     ))
+    if safety:
+        metrics.update(safety.metrics(totals["unmet_load_kwh"]))
+    area = facility.raw.get("cultivation_area_m2")
+    load = totals["total_load_kwh"]
+    metrics.update(
+        kwh_m2_day=load/(area*days) if area else None,
+        co2_kg_m2_day=metrics["co2e_total_kg"]/(area*days) if area else None,
+        scr=totals["pv_self_consumption_kwh"]/totals["pv_kwh"] if totals["pv_kwh"] else None,
+        ssr=(load-totals["grid_import_kwh"])/load if load else None,
+    )
     return EpisodeResult(
         facility=facility_name,
         controller=controller.label,

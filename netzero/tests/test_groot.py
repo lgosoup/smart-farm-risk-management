@@ -41,3 +41,15 @@ def test_local_calendar_and_gap():
     del values["2022123115"]
     with pytest.raises(ValueError):
         parse_power(data,9)
+
+
+def test_basil_limits():
+    from netzero.safety import Safety
+    from netzero.fuzzy import get_crop_model
+    check = Safety(get_crop_model("basil"))
+    check.record("water_temperature",30,0.25)
+    assert check.failures == set()
+    check.record("water_temperature",30.1,0.25)
+    check.record("dli",6.9,24)
+    assert check.failures == {"water_temperature","dli"}
+    assert check.stats["water_temperature_longest_h"] == 0.5
