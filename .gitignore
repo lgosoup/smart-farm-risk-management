@@ -54,3 +54,8 @@ model_cache/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local session queue and machine-specific hook commands
+/.groot-local/
+/.claude/settings.local.json
+/.codex/hooks.json
