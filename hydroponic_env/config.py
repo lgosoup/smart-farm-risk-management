@@ -462,9 +462,10 @@ class EnvironmentConfig:
 
 @dataclass(frozen=True)
 class EnergyConfig:
+    pv_kwp: float = 0.0
     pv_area_m2: float = 0.0
     pv_efficiency_ref: float = 0.2
-    pv_temperature_coefficient_per_c: float = -0.004
+    pv_temperature_coefficient_per_c: float = -0.0037
     pv_reference_temperature_c: float = 25.0
     pv_inverter_limit_w: Optional[float] = None
     auxiliary_load_w: float = 0.0
@@ -474,8 +475,8 @@ class EnergyConfig:
     battery_max_soc: float = 0.9
     battery_max_charge_w: float = 0.0
     battery_max_discharge_w: float = 0.0
-    battery_charge_efficiency: float = 0.95
-    battery_discharge_efficiency: float = 0.95
+    battery_charge_efficiency: float = 0.922
+    battery_discharge_efficiency: float = 0.922
     battery_degradation_per_kwh: float = 0.00001
     battery_thermal_time_constant_hours: float = 24.0
     battery_heat_c_per_kwh: float = 0.05
@@ -485,7 +486,7 @@ class EnergyConfig:
     parameters: Mapping[str, ParameterValue] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.pv_area_m2 < 0 or self.auxiliary_load_w < 0:
+        if self.pv_kwp < 0 or self.pv_area_m2 < 0 or self.auxiliary_load_w < 0:
             raise ValueError("PV area and auxiliary load must be non-negative")
         if not 0 <= self.pv_efficiency_ref <= 1:
             raise ValueError("pv_efficiency_ref must be in [0, 1]")

@@ -342,7 +342,7 @@ class PhysicalMilestoneTests(unittest.TestCase):
         result = env.step({"battery_charge_w": 50.0})
 
         self.assertGreater(env.state.battery_soc, 0.5)
-        self.assertAlmostEqual(env.state.battery_soc, 0.511875, places=7)
+        self.assertAlmostEqual(env.state.battery_soc, 0.511525, places=7)
         self.assertGreater(result.info["resources"]["pv_self_consumption_kwh"], 0.0)
         self.assertGreaterEqual(result.info["resources"]["carbon_kg"], 0.0)
         self.assertAlmostEqual(result.info["diagnostics"]["power_balance_residual_max_w"], 0.0, places=8)

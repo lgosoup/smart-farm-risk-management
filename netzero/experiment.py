@@ -414,6 +414,7 @@ def run_physical_episode(
     aeration_scale: float = 1.0,
     sensor_bias: bool = True,
     sensor_stress: str = "none",
+    energy_config=None,
     water_temp_limit_c: Optional[float] = None,
 ) -> EpisodeResult:
     """Run a controller against the new substepped physical environment.
@@ -453,6 +454,7 @@ def run_physical_episode(
     config = replace(
         base_config,
         crop=crop_config,
+        energy=energy_config or base_config.energy,
         initial_water_temperature_c=crop_model.targets["water_temperature"],
         initial_auxiliary_sensors={
             "pH": crop_model.targets["pH"],
