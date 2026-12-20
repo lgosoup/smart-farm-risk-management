@@ -92,11 +92,31 @@ def run_improvement_cycle(
     reward_details: Dict[str, Any] = {}
     if isinstance(pending, dict) and isinstance(pending.get("action_id"), str):
         # 보상은 액션 적용 '이후' 패킷으로만 계산한다(이전 패킷이 섞이면 다른 액션의 결과가 보상에 들어간다).
-        # 적용 이후 패킷이 하나도 없으면 예전처럼 최근 패킷 전체를 쓴다.
         after = _packets_since(recent_packets, pending.get("applied_at"))
+        if not after:
+            # 변경 뒤 새 관측이 없다: 이전 자료로 보상을 주지 않고, 평가 전인 변경 위에
+            # 다른 변경을 쌓지도 않는다. 대기 상태는 그대로 둔다.
+            hold = {"decision": "HOLD", "reason": "변경 뒤 새 관측 없음: 이전 변경 평가 대기",
+                    "bias_tags": [], "notes": []}
+            state["last_cycle"] = {"ts": now_iso(), "selected_action": None, "decision": "HOLD",
+                                   "gate": hold, "reward": None}
+            save_state(state_path, state)
+            return {
+                "ts": now_iso(),
+                "selected_action": None,
+                "decision": "HOLD",
+                "gate": hold,
+                "change": {"ok": False},
+                "reward_updated": False,
+                "reward": None,
+                "reward_details": {"skipped": "no packets after applied_at",
+                                   "applied_at": pending.get("applied_at")},
+                "state_path": state_path,
+            }
         reward_value, reward_details = compute_reward(
-            recent_packets=after or recent_packets,
+            recent_packets=after,
             vision_capture_dir=vision_capture_dir,
+            not_before=pending.get("applied_at"),
         )
         update_reward(bandit_state=state["bandit"], action_id=str(pending["action_id"]), reward=float(reward_value))
         state["pending"] = None

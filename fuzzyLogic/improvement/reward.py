@@ -26,18 +26,28 @@ def compute_reward(
     recent_packets: List[Dict[str, Any]],
     vision_capture_dir: str = str(_DATA_DIR / "vision_captures"),
     target_alarm_rate: Tuple[float, float] = (0.05, 0.25),
+    not_before: Optional[str] = None,
 ) -> Tuple[float, Dict[str, Any]]:
     """Compute reward for the previous cycle.
 
     Priority 1: webcam plant health analysis (vision score) if today's image exists.
     Priority 2: heuristic proxy (alarm rate + stability) when image unavailable.
 
+    not_before: ISO time of the change being judged; an image older than it is not used.
+
+    The heuristic is an alarm-rate and stability proxy: fewer alarms is not a
+    measure of growth, and the details say so (growth_evidence False).
+
     Returns (reward, details).
     """
     # Priority 1: vision-based reward
     try:
         compute_vision_reward = _import_vision()
-        vision_result = compute_vision_reward(vision_capture_dir)
+        since = None
+        if isinstance(not_before, str):
+            from datetime import datetime
+            since = datetime.fromisoformat(not_before).timestamp()
+        vision_result = compute_vision_reward(vision_capture_dir, not_before=since)
         if vision_result is not None:
             reward, details = vision_result
             log.info("비전 보상 계산 완료: composite=%.4f reward=%.4f", details.get("composite", 0), reward)
@@ -79,6 +89,9 @@ def compute_reward(
 
     return reward, {
         "source": "heuristic",
+        "basis": "alarm-rate and risk-stability proxy, not a growth measure",
+        "growth_evidence": False,
+        "n_packets": len(recent_packets),
         "alarm_rate": alarm_rate,
         "mean_risk_jump": mean_jump,
         "rate_penalty": rate_penalty,

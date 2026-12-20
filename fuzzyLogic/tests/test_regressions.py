@@ -273,3 +273,54 @@ def test_strong_warning_rule_not_diluted_by_boundary_rules():
     inputs = {"water_temperature": 16.0, "pH": 6.5, "flow_ratio": 0.85, "EC": 0.12, "turbidity": 0.5}
     _, label, *_ = infer(fuzzify_inputs(inputs, cfg, ec_mode="water"), cfg)
     assert label in {"경고", "위험"}
+
+
+def _improvement_files(tmp_path, applied, rows):
+    hp = tmp_path / "packets.jsonl"
+    hp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+    sp = tmp_path / "state.json"
+    state = {
+        "overrides": {"memberships": {}, "rule_weights": {}},
+        "bandit": {"algo": "ucb1", "c": 0.35, "actions": {}},
+        "pending": {"action_id": "W_R6_UP", "applied_at": applied.isoformat(timespec="seconds")},
+    }
+    sp.write_text(json.dumps(state), encoding="utf-8")
+    return hp, sp
+
+
+def test_no_packet_after_the_change_gives_no_reward_and_no_new_change(tmp_path):
+    """08: 변경 뒤 새 관측이 없으면 이전 패킷으로 보상을 주지 않고, 다른 변경도 쌓지 않는다."""
+    from improvement.run_cycle import run_improvement_cycle
+
+    applied = datetime.now().astimezone() - timedelta(minutes=1)
+    rows = [{"inputs": {"timestamp": (applied - timedelta(minutes=i + 1)).isoformat(timespec="seconds")},
+             "action_key": "위험", "risk": {"risk_score": 80.0}} for i in range(20)]
+    hp, sp = _improvement_files(tmp_path, applied, rows)
+    out = run_improvement_cycle(state_path=str(sp), history_packets_path=str(hp), use_llm_gate=False,
+                                vision_capture_dir=str(tmp_path / "no_vision"))
+    assert out["reward_updated"] is False and out["decision"] == "HOLD"
+    assert out["change"] == {"ok": False} and out["selected_action"] is None
+    saved = json.loads(sp.read_text(encoding="utf-8"))
+    assert saved["pending"]["action_id"] == "W_R6_UP"                  # still waiting for its evaluation
+    assert saved["bandit"]["actions"] == {}                             # no reward recorded
+    assert saved["overrides"] == {"memberships": {}, "rule_weights": {}}
+
+
+def test_vision_image_older_than_the_change_is_not_used(tmp_path):
+    import os
+
+    from improvement.reward import compute_reward
+
+    captures = tmp_path / "captures"
+    captures.mkdir()
+    image = captures / f"{datetime.now():%Y%m%d}.jpg"
+    image.write_bytes(b"not read: older than the change")
+    old = (datetime.now() - timedelta(hours=2)).timestamp()
+    os.utime(image, (old, old))
+    applied = datetime.now().astimezone() - timedelta(minutes=30)
+    packets = [{"action_key": "안정", "risk": {"risk_score": 20.0}}] * 10
+    reward, details = compute_reward(recent_packets=packets, vision_capture_dir=str(captures),
+                                     not_before=applied.isoformat(timespec="seconds"))
+    assert details["source"] == "heuristic"
+    # fewer alarms is a proxy, not growth
+    assert details["growth_evidence"] is False and "not a growth measure" in details["basis"]

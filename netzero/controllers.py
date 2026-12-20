@@ -112,6 +112,7 @@ class Controller:
         invalid = self._invalid_inputs(obs, modeled) + [f"next:{v}" for v in self._invalid_inputs(obs_next, modeled)]
         if invalid:
             self.last_update = {"updated": False, "reason": "관측 불량", "invalid_inputs": invalid}
+            self.model.note_skipped("invalid_observation")
             return
         if not self.model.learn:
             self.last_update = {"updated": False, "reason": "학습 꺼짐"}

@@ -138,6 +138,7 @@ def compute_plant_health_score(
 
 def compute_vision_reward(
     capture_dir: str | Path,
+    not_before: Optional[float] = None,
 ) -> Optional[Tuple[float, Dict]]:
     """
     오늘 날짜(YYYYMMDD.jpg/png) 이미지를 찾아 보상값 계산.
@@ -152,6 +153,9 @@ def compute_vision_reward(
 
     if today_path is None:
         return None
+    # an image taken before the change being judged says nothing about it
+    if not_before is not None and today_path.stat().st_mtime < not_before:
+        return None
 
     try:
         composite, details = compute_plant_health_score(today_path, capture_dir)
@@ -160,4 +164,5 @@ def compute_vision_reward(
 
     reward = float(np.clip(composite * 1.2 - 0.1, -0.1, 1.1))
     details["reward"] = round(reward, 4)
-    return reward, {"source": "vision", **details}
+    return reward, {"source": "vision", "basis": "image health score of today's capture",
+                    "image_path": str(today_path), **details}
