@@ -161,3 +161,49 @@ def test_controller_records_per_variable_results_and_only_real_updates():
 def test_exploration_stays_disabled():
     ctrl = make_controller("C", FAC, get_crop_model("basil"))
     assert not getattr(ctrl, "explore", False)
+
+
+# ---------------------------------------------------------------------------
+# seq 60 반려: 나누기 전에 분모 검사, 망각계수 검증, eigh 실패 복구
+@pytest.mark.parametrize("lam", [0.0, -0.5, 1.5, math.nan, math.inf])
+def test_forgetting_factor_must_be_finite_in_0_1(lam):
+    with pytest.raises(ValueError):
+        LearnedDynamics(FAC, forgetting=lam)
+    assert LearnedDynamics(FAC, forgetting=1.0).lam == 1.0
+
+
+def test_zero_denominator_is_refused_before_dividing_without_warnings():
+    m = _model()
+    vm = m.models["EC"]
+    vm.P = np.zeros_like(vm.P)
+    vm.P[0, 0] = -m.lam                               # bias 대각만 −λ → 분모 λ + φᵀPφ = 0
+    x = _x()
+    with np.errstate(all="raise"):
+        res = m.update(x, {}, 20.0, 0.0, dict(x, EC=x["EC"] + 0.001))
+    assert res["EC"] == {"updated": False, "reason": "numeric_guard"}
+    assert vm.guard_rejected == 1 and vm.recoveries == 1
+    with np.errstate(all="raise"):
+        again = m.update(x, {}, 20.0, 0.0, dict(x, EC=x["EC"] + 0.001))
+    assert again["EC"]["updated"]                     # 다음 정상 갱신
+
+
+def test_eigh_failure_recovers_only_that_variable(monkeypatch):
+    m, rng = _model(), np.random.default_rng(5)
+    original = np.linalg.eigh
+    calls = {"n": 0}
+
+    def failing(a, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 3:                            # 세 번째 변수(EC)의 분해만 실패
+            raise np.linalg.LinAlgError("synthetic")
+        return original(a, *args, **kwargs)
+
+    monkeypatch.setattr(np.linalg, "eigh", failing)
+    x, u = _x(rng), _u(rng)
+    res = m.update(x, u, 20.0, 0.0, m.predict(x, u, 20.0, 0.0))
+    monkeypatch.setattr(np.linalg, "eigh", original)
+    order = list(m.models)
+    failed = order[2]
+    assert res[failed] == {"updated": False, "reason": "numeric_guard"}
+    assert m.models[failed].recoveries == 1
+    assert all(res[v]["updated"] for v in order if v != failed)

@@ -81,6 +81,8 @@ class LearnedDynamics:
     def __init__(self, facility: Facility, learn: bool = True, forgetting: float = 0.995) -> None:
         self.learn = learn
         self.lam = float(forgetting)
+        if not (math.isfinite(self.lam) and 0.0 < self.lam <= 1.0):
+            raise ValueError("forgetting factor must be finite and in (0, 1]")
         self.step_fraction_of_hour = float(facility.step_minutes) / 60.0
         self.models: Dict[str, _VarModel] = {}
         self.n_updates = 0
@@ -198,7 +200,10 @@ class LearnedDynamics:
         with its eigenvalues capped at COV_CAP_X_PRIOR x the largest prior variance."""
         if not np.all(np.isfinite(P)):
             return None
-        w, V = np.linalg.eigh(P)
+        try:
+            w, V = np.linalg.eigh(P)
+        except np.linalg.LinAlgError:
+            return None   # treated like a broken covariance: this variable is recovered
         scale = max(1.0, float(np.max(np.abs(w))))
         if float(np.min(w)) < -PSD_TOLERANCE * scale:
             return None
@@ -244,12 +249,14 @@ class LearnedDynamics:
                 continue
             Pphi = vm.P @ phi
             denom = self.lam + float(phi @ Pphi)
-            k = Pphi / denom
-            theta = vm.theta + k * err
-            P = (vm.P - np.outer(k, Pphi)) / self.lam
-            P = (P + P.T) / 2.0
-            checked = self._checked_covariance(vm, P) if math.isfinite(denom) and denom > 0 else None
-            if (checked is None or not np.all(np.isfinite(theta))
+            checked = theta = None
+            if math.isfinite(denom) and denom > 0:   # checked before dividing by it
+                k = Pphi / denom
+                theta = vm.theta + k * err
+                P = (vm.P - np.outer(k, Pphi)) / self.lam
+                P = (P + P.T) / 2.0
+                checked = self._checked_covariance(vm, P)
+            if (checked is None or theta is None or not np.all(np.isfinite(theta))
                     or np.any(np.abs(theta) > COEFFICIENT_LIMIT)):
                 # undo: keep the previous estimate (the update is not applied). If the
                 # covariance itself is broken, reset it so that learning can resume.
