@@ -322,13 +322,20 @@ def _control_record(commands, learning, decision_info, controller_observation) -
             "controller_observation": dict(controller_observation)}
 
 
+def _digest(rows) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    for row in rows:
+        h.update(repr(row).encode("utf-8"))
+    return h.hexdigest()
+
+
 def _scenario_records(scenario, *, full: bool) -> Dict[str, object]:
     """The weather timeline and the forecast records. With the trace off the records
     list is left empty (same type) and forecast_records_summary keeps their size and
     a digest: the records alone are ~1 MB per simulated day (every issue time x
     horizon) and grow with the run length. With the trace on both are kept."""
-    import hashlib
-
     weather = [vars(point) for point in scenario.weather]
     forecasts = [
         {"issued_at_step": row.issued_at_step, "valid_at_step": row.valid_at_step,
@@ -338,12 +345,7 @@ def _scenario_records(scenario, *, full: bool) -> Dict[str, object]:
     ] if full else None
     summary_only = not full
 
-    def digest(rows) -> str:
-        h = hashlib.sha256()
-        for row in rows:
-            h.update(repr(row).encode("utf-8"))
-        return h.hexdigest()
-
+    digest = _digest
     return {
         "weather_timeline": weather,
         "forecast_records": forecasts if full else [],
@@ -964,6 +966,15 @@ def run_physical_episode(
             "decision_interval_minutes": step_minutes,
             "physics_step_minutes": physics_step_minutes,
             "learning_summary": learning_summary,
+            # what fixes the condition besides the config (step 19 comparison key)
+            "run_options": {"hp_curve": hp_curve, "aeration_scale": aeration_scale, "sensor_bias": sensor_bias,
+                            "sensor_stress": sensor_stress, "solar_peak_w_m2": solar_peak_w_m2,
+                            "water_temp_limit_c": water_temp_limit_c, "grid_import_limit_w": grid_import_limit_w},
+            "weather_source": (
+                {"kind": "external", "sha256": _digest([sorted(vars(p).items()) for p in hourly_weather])}
+                if hourly_weather is not None else
+                # synthetic weather is drawn per seed: replicates of one condition differ in it
+                {"kind": "synthetic", "climate": climate, "varies_with_seed": True}),
             # light aggregates kept with or without the trace (step 18)
             "decision_summary": decision_summary.as_dict(),
             "rls_diagnostics": (controller.model.diagnostics()
@@ -1012,17 +1023,41 @@ def compare_physical(
 
 
 CONDITION_FIELDS = ("facility", "crop", "climate", "days", "environment", "scenario_id", "grid",
-                    "events", "decision_interval_minutes", "physics_step_minutes")
+                    "events", "decision_interval_minutes", "physics_step_minutes", "config_sha256",
+                    "run_options", "safety_policy", "weather_source")
 
 
 def comparison_condition(result: EpisodeResult) -> tuple:
-    """Everything two runs must share to be compared (all but controller and seed)."""
+    """Everything two runs must share to be compared (all but controller and seed):
+    the environment config (energy supply, PV, battery, limits, equipment presets,
+    sensors), run options, the safety policy and where the weather came from. External
+    weather is identified by its content (two months of one site share a scenario
+    name); synthetic weather by its climate only, since it is drawn per seed and the
+    seeds are the replicates."""
     ec = result.episode_config or {}
     grid = ec.get("grid") or {}
-    events = json.dumps(ec.get("events") or [], sort_keys=True, default=str)
+
+    def text(value) -> str:
+        return json.dumps(value, sort_keys=True, default=str)
+
+    run_info_ = ec.get("run_info") or {}
+    config = ec.get("config")
     return (result.facility, result.crop, result.climate, result.days, result.environment,
-            ec.get("scenario_id"), grid.get("grid_id") if isinstance(grid, Mapping) else None, events,
-            ec.get("decision_interval_minutes"), ec.get("physics_step_minutes"))
+            ec.get("scenario_id"), grid.get("grid_id") if isinstance(grid, Mapping) else None,
+            text(ec.get("events") or []), ec.get("decision_interval_minutes"), ec.get("physics_step_minutes"),
+            _digest([text(config)]) if config is not None else None, text(ec.get("run_options")),
+            text(run_info_.get("evaluation_policy") if isinstance(run_info_, Mapping) else None),
+            text(ec.get("weather_source")))
+
+
+def _refuse_duplicates(results: Sequence[EpisodeResult]) -> None:
+    seen: set = set()
+    for result in results:
+        key = (comparison_condition(result), result.controller, result.seed)
+        if key in seen:
+            raise ValueError(f"duplicate run for {result.facility}/{result.controller} seed {result.seed} "
+                             "under the same condition")
+        seen.add(key)
 
 
 def aggregate_physical_results(results: Sequence[EpisodeResult]) -> List[Dict[str, object]]:
@@ -1035,16 +1070,10 @@ def aggregate_physical_results(results: Sequence[EpisodeResult]) -> List[Dict[st
     # scenario, grid, events, step lengths): a controller is paired with the A runs of
     # its own condition, seed by seed. A repeated (condition, controller, seed) would
     # silently replace a run in the pairing, so it is refused.
+    _refuse_duplicates(results)
     groups: Dict[tuple, List[EpisodeResult]] = {}
-    seen: set = set()
     for result in results:
-        condition = comparison_condition(result)
-        key = (condition, result.controller, result.seed)
-        if key in seen:
-            raise ValueError(f"duplicate run for {result.facility}/{result.controller} seed {result.seed} "
-                             "under the same condition")
-        seen.add(key)
-        groups.setdefault((condition, result.controller), []).append(result)
+        groups.setdefault((comparison_condition(result), result.controller), []).append(result)
     out = []
     for (condition, controller), rows in sorted(groups.items(), key=lambda item: (repr(item[0][0]), item[0][1])):
         facility = condition[0]
@@ -1081,6 +1110,21 @@ def aggregate_physical_results(results: Sequence[EpisodeResult]) -> List[Dict[st
 def paired_environment_comparison(
     legacy_results: Sequence[EpisodeResult], physical_results: Sequence[EpisodeResult]
 ) -> List[Dict[str, object]]:
+    # legacy and physical differ by design; everything else must match. Each side may
+    # hold one condition per (facility, controller) only: mixed conditions are refused.
+    for side in (legacy_results, physical_results):
+        _refuse_duplicates(side)
+        conditions: Dict[tuple, set] = {}
+        for row in side:
+            conditions.setdefault((row.facility, row.controller), set()).add(comparison_condition(row))
+        if any(len(found) > 1 for found in conditions.values()):
+            raise ValueError("mixed conditions for one facility and controller: compare one condition at a time")
+    for legacy_row in legacy_results:
+        for physical_row in physical_results:
+            if ((legacy_row.facility, legacy_row.controller) == (physical_row.facility, physical_row.controller)
+                    and (legacy_row.crop, legacy_row.climate, legacy_row.days)
+                    != (physical_row.crop, physical_row.climate, physical_row.days)):
+                raise ValueError("legacy and physical runs differ in crop, climate or days")
     out = []
     keys = sorted({(row.facility, row.controller) for row in legacy_results} &
                   {(row.facility, row.controller) for row in physical_results})
@@ -1103,11 +1147,13 @@ def paired_environment_comparison(
 
 
 def summary_rows(results: Sequence[EpisodeResult]) -> List[Dict[str, object]]:
-    base = {(r.facility, r.seed): r for r in results if r.controller == "A"}
+    # the baseline is the A run of the same condition and seed (not just facility and seed)
+    _refuse_duplicates(results)
+    base = {(comparison_condition(r), r.seed): r for r in results if r.controller == "A"}
     rows = []
     for r in results:
         m = r.metrics
-        b = base.get((r.facility, r.seed))
+        b = base.get((comparison_condition(r), r.seed))
         if b and not (m.get("safety_pass", True) and b.metrics.get("safety_pass", True)):
             b = None
         saving = None

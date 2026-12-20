@@ -180,3 +180,82 @@ def test_paired_seed_differences_refuse_duplicate_seeds():
     with pytest.raises(ValueError):
         paired_seed_differences([{"seed": 0, "x": 1.0}, {"seed": 0, "x": 2.0}], [{"seed": 0, "x": 1.0}], "x")
     assert paired_seed_differences([{"seed": 0, "x": 1.0}], [{"seed": 0, "x": 3.0}, {"seed": 1, "x": 9.0}], "x") == {0: 2.0}
+
+
+# ---------------------------------------------------------------------------
+# seq 72 반려: 비교 키에 고정 설정·정책·외부 기상 구분. 기존 결과를 복제해 조건만 바꾼다.
+from copy import deepcopy as _deepcopy  # noqa: E402
+from dataclasses import replace as _replace  # noqa: E402
+
+from netzero.experiment import paired_environment_comparison, summary_rows  # noqa: E402
+
+
+def _variant(result, controller=None, seed=None, **config_changes):
+    ec = _deepcopy(result.episode_config)
+    for path, value in config_changes.items():
+        node = ec
+        *parents, leaf = path.split("__")
+        for part in parents:
+            node = node[part]
+        node[leaf] = value
+    return _replace(result, episode_config=ec, controller=controller or result.controller,
+                    seed=result.seed if seed is None else seed)
+
+
+def _legacy_like(result):
+    # summary_rows는 레거시 표: 레거시 전용 지표 칸만 채워 복제한다(시뮬레이션 없음)
+    # 안전 통과로 두어 절감 칸이 조건 일치 여부로만 갈리게 한다
+    return _replace(result, metrics={**result.metrics, "pred_mae_wt_first_day": None,
+                                     "pred_mae_wt_last_day": None, "adaptation_hours": None,
+                                     "safety_pass": True})
+
+
+def _paired(rows, controller="C"):
+    return [r["paired_vs_A"] for r in rows if r["controller"] == controller]
+
+
+@pytest.mark.parametrize("change", [
+    {"config__energy__pv_kwp": 2.0},                                   # PV 유무
+    {"config__energy__battery_capacity_wh": 5000.0},                    # 배터리
+    {"config__energy__auxiliary_load_w": 300.0},                        # 보조부하
+    {"config__energy__grid_import_limit_w": 400.0},                     # 한도
+    {"run_options__hp_curve": "budget"},                                # 히트펌프 곡선
+    {"run_options__sensor_stress": "dropout"},                          # 센서 조건
+    {"run_info__evaluation_policy": {"minimum_rate": 0.9, "allowed_danger_h": 1.0, "unmet_scope": "all"}},
+    {"weather_source": {"kind": "external", "sha256": "another month"}},  # 같은 site·일수, 다른 달
+])
+def test_a_and_d_differing_in_fixed_settings_are_not_paired(outage_runs, change):
+    a, d = outage_runs["A"], _variant(outage_runs["C_off"], controller="D")
+    assert _paired(aggregate_physical_results([a, d]), "D")[0]                 # 같은 조건: 짝
+    d_changed = _variant(d, **change)
+    assert comparison_condition(d_changed) != comparison_condition(a)
+    assert _paired(aggregate_physical_results([a, d_changed]), "D") == [{}]   # 다른 조건: 짝 없음
+    same = summary_rows([_legacy_like(a), _legacy_like(d)])
+    changed = summary_rows([_legacy_like(a), _legacy_like(d_changed)])
+    d_label = [r for r in same if r["controller"] != same[0]["controller"]][0]["controller"]
+    assert next(r for r in same if r["controller"] == d_label)["energy_saving_%"] is not None
+    assert next(r for r in changed if r["controller"] == d_label)["energy_saving_%"] is None
+
+
+def test_synthetic_weather_replicates_stay_in_one_group(outage_runs):
+    a0 = _variant(outage_runs["A"], weather_source={"kind": "synthetic", "climate": "x", "varies_with_seed": True})
+    c0 = _variant(outage_runs["C_off"], weather_source=a0.episode_config["weather_source"])
+    # 시드마다 날씨 타임라인이 달라도(합성) 같은 조건의 반복이다
+    a1 = _variant(a0, seed=1, weather_timeline=[{"t": "other"}])
+    c1 = _variant(c0, seed=1, weather_timeline=[{"t": "other"}])
+    rows = aggregate_physical_results([a0, c0, a1, c1])
+    c_row = next(r for r in rows if r["controller"] == "C")
+    assert c_row["replicates"] == 2
+    assert c_row["paired_vs_A"]["energy_kwh_candidate_minus_A"]["n"] == 2
+
+
+def test_legacy_summary_and_environment_comparison_refuse_mixed_conditions(outage_runs):
+    a, c = outage_runs["A"], outage_runs["C_off"]
+    with pytest.raises(ValueError, match="duplicate"):
+        summary_rows([_legacy_like(a), _legacy_like(a)])
+    mixed = [c, _variant(c, seed=0, config__energy__pv_kwp=2.0)]
+    with pytest.raises(ValueError, match="mixed conditions"):
+        paired_environment_comparison([c], mixed)
+    with pytest.raises(ValueError, match="crop, climate or days"):
+        paired_environment_comparison([_replace(c, crop="lettuce")], [c])
+    assert paired_environment_comparison([c], [c])          # 한 조건이면 그대로 비교
