@@ -159,6 +159,25 @@ class Event:
         raise ValueError(f"unknown event: {s}")
 
 
+LEGACY_STEPS_PER_DAY = 24 * (60 // 15)
+DEVICE_FAULT_KINDS = ("degrade_device", "remove_device")
+
+
+def legacy_events_to_scenario(events: Sequence["Event"]) -> List[ScenarioEvent]:
+    """Day-level --event faults as physical scenario events (the CLI conversion; also
+    the form both environments record, so their faults can be compared)."""
+    return [
+        ScenarioEvent(
+            event.day * LEGACY_STEPS_PER_DAY,
+            "degrade_device" if event.type == "degrade" else "remove_device",
+            target=event.device,
+            value=event.factor,
+            duration_steps=1,
+        )
+        for event in events
+    ]
+
+
 @dataclass
 class EpisodeResult:
     facility: str
@@ -577,6 +596,8 @@ def run_episode(
         runtime_sec=time.time() - t0,
         episode_config={
             "grid": _grid_info(grid_p),
+            # the faults this run had, in the physical scenario-event form (step 19)
+            "events": [vars(event) for event in legacy_events_to_scenario(events)],
             "run_info": run_info(
                 "legacy_virtual_farm", ctrl, crop_model, energy_source="rated power (legacy path)",
                 evaluation_policy="legacy metrics (in-range rate, alarm hours); no safety pass/fail"),
@@ -1119,12 +1140,26 @@ def paired_environment_comparison(
             conditions.setdefault((row.facility, row.controller), set()).add(comparison_condition(row))
         if any(len(found) > 1 for found in conditions.values()):
             raise ValueError("mixed conditions for one facility and controller: compare one condition at a time")
+    def grid_id(row: EpisodeResult):
+        grid = (row.episode_config or {}).get("grid") or {}
+        return grid.get("grid_id") if isinstance(grid, Mapping) else None
+
+    def faults(row: EpisodeResult):
+        events = (row.episode_config or {}).get("events") or []
+        return sorted(json.dumps(e, sort_keys=True, default=str) for e in events
+                      if isinstance(e, Mapping) and e.get("kind") in DEVICE_FAULT_KINDS)
+
     for legacy_row in legacy_results:
         for physical_row in physical_results:
-            if ((legacy_row.facility, legacy_row.controller) == (physical_row.facility, physical_row.controller)
-                    and (legacy_row.crop, legacy_row.climate, legacy_row.days)
+            if (legacy_row.facility, legacy_row.controller) != (physical_row.facility, physical_row.controller):
+                continue
+            if ((legacy_row.crop, legacy_row.climate, legacy_row.days)
                     != (physical_row.crop, physical_row.climate, physical_row.days)):
                 raise ValueError("legacy and physical runs differ in crop, climate or days")
+            if grid_id(legacy_row) != grid_id(physical_row):
+                raise ValueError("legacy and physical runs use different grid profiles")
+            if faults(legacy_row) != faults(physical_row):
+                raise ValueError("legacy and physical runs differ in device faults or their timing")
     out = []
     keys = sorted({(row.facility, row.controller) for row in legacy_results} &
                   {(row.facility, row.controller) for row in physical_results})
@@ -1303,17 +1338,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 events=events,
             ))
     if args.environment in {"physical", "compare"}:
-        legacy_steps_per_day = 24 * (60 // 15)
-        converted_events = [
-            ScenarioEvent(
-                event.day * legacy_steps_per_day,
-                "degrade_device" if event.type == "degrade" else "remove_device",
-                target=event.device,
-                value=event.factor,
-                duration_steps=1,
-            )
-            for event in events
-        ]
+        converted_events = legacy_events_to_scenario(events)
         physical_results = compare_physical(
             args.facility,
             codes,

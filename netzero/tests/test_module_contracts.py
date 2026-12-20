@@ -259,3 +259,58 @@ def test_legacy_summary_and_environment_comparison_refuse_mixed_conditions(outag
     with pytest.raises(ValueError, match="crop, climate or days"):
         paired_environment_comparison([_replace(c, crop="lettuce")], [c])
     assert paired_environment_comparison([c], [c])          # 한 조건이면 그대로 비교
+
+
+# ---------------------------------------------------------------------------
+# seq 74 반려: 레거시 고장 이벤트 기록·조건 반영, 환경 비교의 전력망·고장 일치
+from netzero.experiment import CONTROLLER_LABELS, Event, legacy_events_to_scenario, run_episode  # noqa: E402
+
+FAULT = (Event(0, "remove", "vent_fan"),)
+
+
+@pytest.fixture(scope="module")
+def legacy_runs():
+    kw = dict(crop="basil", days=1, seed=0)
+    return {"A": run_episode("evaluation_greenhouse", "A", **kw),
+            "A_fault": run_episode("evaluation_greenhouse", "A", events=FAULT, **kw),
+            "D_fault": run_episode("evaluation_greenhouse", "D", events=FAULT, **kw),
+            "C_fault": run_episode("evaluation_greenhouse", "C", events=FAULT, **kw)}
+
+
+def test_cli_day_events_convert_once_to_scenario_steps():
+    converted = legacy_events_to_scenario([Event.parse("degrade:fan:0.5@1"), Event.parse("remove:pump@2")])
+    assert [(e.step, e.kind, e.target, e.value) for e in converted] == [
+        (96, "degrade_device", "fan", 0.5), (192, "remove_device", "pump", 1.0)]
+
+
+def test_legacy_runs_record_their_faults_in_the_condition(legacy_runs):
+    a, a_fault, d_fault = legacy_runs["A"], legacy_runs["A_fault"], legacy_runs["D_fault"]
+    assert a.episode_config["events"] == []
+    assert a_fault.episode_config["events"] == [vars(e) for e in legacy_events_to_scenario(FAULT)]
+    assert comparison_condition(a) != comparison_condition(d_fault)
+    assert comparison_condition(a_fault) == comparison_condition(d_fault)
+    label = lambda rows, r: next(x for x in rows if x["controller"] == CONTROLLER_LABELS["D"])  # noqa: E731
+    # 고장 없는 A와 고장 있는 D는 짝이 아니다. 같은 고장끼리는 그대로 비교된다
+    assert label(summary_rows([a, d_fault]), d_fault)["energy_saving_%"] is None
+    assert label(summary_rows([a_fault, d_fault]), d_fault)["energy_saving_%"] is not None
+
+
+def test_environment_comparison_requires_the_same_grid_and_faults(legacy_runs):
+    legacy_c = legacy_runs["C_fault"]
+    physical_c = run_physical_episode("evaluation_greenhouse", "C", crop="basil", days=1, seed=0, with_trace=False,
+                                      scenario_events=tuple(legacy_events_to_scenario(FAULT)))
+    assert paired_environment_comparison([legacy_c], [physical_c])          # 같은 고장·시각: 비교 유지
+    no_fault = _variant(physical_c, events=[])
+    with pytest.raises(ValueError, match="device faults"):
+        paired_environment_comparison([legacy_c], [no_fault])
+    later = _variant(physical_c, events=[dict(vars(e), step=e.step + 96) for e in legacy_events_to_scenario(FAULT)])
+    with pytest.raises(ValueError, match="device faults"):
+        paired_environment_comparison([legacy_c], [later])                  # 시간 불일치
+    other_grid = _variant(physical_c, grid__grid_id="vn_annual_2024")
+    with pytest.raises(ValueError, match="grid"):
+        paired_environment_comparison([legacy_c], [other_grid])
+    # 고장이 없는 단일 정상 조건도 그대로 비교
+    normal_legacy = run_episode("evaluation_greenhouse", "C", crop="basil", days=1, seed=0)
+    normal_physical = run_physical_episode("evaluation_greenhouse", "C", crop="basil", days=1, seed=0,
+                                           with_trace=False)
+    assert paired_environment_comparison([normal_legacy], [normal_physical])
