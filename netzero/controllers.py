@@ -14,7 +14,17 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 from .facility import Control, Facility, FUNCTIONS
 from .fuzzy import CropModel
 from .grid import GridProfile
+from .criteria import (
+    CRITERIA_DIRECTIONS,
+    OBSERVATION_KEYS,
+    PREDICTION_ROLES,
+    Criteria,
+    dli_outlook,
+    readings_from_observation,
+)
 from .model import LearnedDynamics
+
+LEARNED_CRITERIA = tuple(name for name, role in PREDICTION_ROLES.items() if role == "learned")
 from .simulator import Climate
 
 
@@ -216,10 +226,16 @@ class FuzzyOptimizer(Controller):
         self.w = weights or OptimizerWeights()
         self.model = LearnedDynamics(facility, learn=learn)
         self.prev: Control = facility.idle_control()
+        # same bounds and danger lines as the after-the-fact safety evaluation
+        self.criteria = Criteria.from_crop(crop)
 
     # ------------------------------------------------------------------
-    def needed_functions(self, obs: Mapping[str, float]) -> List[str]:
-        """Which functions could help now. Devices outside these stay at minimum."""
+    def needed_functions(self, obs: Mapping[str, float], daylight: Optional[bool] = None) -> List[str]:
+        """Which functions could help now. Devices outside these stay at minimum.
+
+        With `daylight` known, states the model does not predict but whose device
+        sign is known (air temperature, DO) also open their devices when the
+        observation is outside the safety bounds."""
         rng = self.crop.optimal_ranges
         tg = self.crop.targets
         need = []
@@ -236,7 +252,60 @@ class FuzzyOptimizer(Controller):
             need.append("ec_down")
         if obs["turbidity"] > 0.3:
             need.append("turbidity_down")
+        if daylight is not None:
+            readings = readings_from_observation(obs)
+            for name in ("air", "do"):
+                needed_sign = self._needed_sign(name, readings.get(name), daylight)
+                for role, (target, sign) in CRITERIA_DIRECTIONS.items():
+                    if target == name and sign == needed_sign and role not in need:
+                        need.append(role)
         return need
+
+    def _needed_sign(self, name: str, value: Optional[float], daylight: bool) -> int:
+        """+1 below the safety bounds, -1 above, 0 inside or unknown."""
+        bounds = self.criteria.bounds.get(self.criteria.resolve(name, daylight))
+        if value is None or bounds is None:
+            return 0
+        lo, hi = bounds
+        if lo is not None and value < lo:
+            return +1
+        if hi is not None and value > hi:
+            return -1
+        return 0
+
+    def _pushes_toward(self, control: Control, name: str, value: Optional[float], daylight: bool) -> bool:
+        needed = self._needed_sign(name, value, daylight)
+        if needed == 0:
+            return False
+        for d in self.facility.devices:
+            if d.id in self.unavailable or control.get(d.id, 0.0) <= d.min_level:
+                continue
+            if any(CRITERIA_DIRECTIONS.get(role) == (name, needed) for role in d.functions):
+                return True
+        return False
+
+    def _safety_key(self, states, control: Control, readings, observed, daylight: bool):
+        """Lexicographic safety rank of one candidate (smaller is safer):
+        predicted danger lines crossed, predicted states outside the bounds,
+        their normalised deviation (later steps weigh 0.5), then observed
+        violations of unpredicted states this candidate does not push back."""
+        dangers, outside, dev = set(), set(), 0.0
+        for k, x in enumerate(states):
+            r = dict(readings)
+            for name, role in PREDICTION_ROLES.items():
+                if role == "learned" and r.get(name) is not None:
+                    r[name] = float(x[OBSERVATION_KEYS[name]])
+            res = self.criteria.evaluate(r, daylight=daylight, names=LEARNED_CRITERIA)
+            dangers |= res.dangers
+            outside |= res.outside
+            dev += (1.0 if k == 0 else 0.5) * sum(res.normalized.values())
+        unaddressed = sorted(
+            name for name in observed.outside - set(LEARNED_CRITERIA)
+            if not (PREDICTION_ROLES.get(name) == "direction_only"
+                    and self._pushes_toward(control, name, readings.get(name), daylight))
+        )
+        key = (len(dangers), len(outside), round(dev, 4), len(unaddressed))
+        return key, {"dangers": sorted(dangers), "outside": sorted(outside), "unaddressed": unaddressed}
 
     def _energy_term(self, kwh: float, hour: int, grid: GridProfile) -> float:
         if self.carbon:
@@ -360,7 +429,10 @@ class FuzzyOptimizer(Controller):
         # horizon counts control steps; the k-th prediction uses inputs at _at(ctx, k)
         t, clim, grid = _at(ctx, 0), ctx.climate, ctx.grid
         idle = self._safe_idle()
-        candidates = self.facility.candidates(self.needed_functions(obs), self.unavailable)
+        daylight = clim.sun(t) > 0
+        readings = readings_from_observation(obs)
+        observed = self.criteria.evaluate(readings, daylight=daylight)
+        candidates = self.facility.candidates(self.needed_functions(obs, daylight), self.unavailable)
         report = dict(self.facility.last_candidate_report)
         if not candidates:
             self.prev = idle
@@ -378,8 +450,10 @@ class FuzzyOptimizer(Controller):
             # lookahead: assume this control is held for the next steps
             # (constant-input rollout), so pre-cooling before a hot hour pays off
             x = x1
+            rollout = [x1]
             for k in range(1, self.horizon):
                 x = self.model.predict(x, c, clim.outdoor_temp(_at(ctx, k)), clim.sun(_at(ctx, k)))
+                rollout.append(x)
                 evk = self.crop.evaluate(x)
                 risks.append(evk.risk_score)
                 violation += 0.5 * self._violation(evk)
@@ -404,12 +478,49 @@ class FuzzyOptimizer(Controller):
                 + (self.w.infeasible_penalty if infeasible else 0.0)
                 - (plan[0] * stored if plan else 0.0)
             )
-            scored.append((round(violation, 3), J, c, x1, ev1))
-        # 1) keep the crop in its optimal range first (lexicographic),
+            safety_key, safety_detail = self._safety_key(rollout, c, readings, observed, daylight)
+            scored.append((round(violation, 3), J, c, x1, ev1, safety_key, safety_detail))
+        # 0) the shared safety criteria come first: a safe candidate wins however
+        #    much it costs; if none is safe, the least violating one is taken
+        pool = scored
+        for i in range(4):
+            best = min(row[5][i] for row in pool)
+            pool = [row for row in pool if row[5][i] <= best + (1e-6 if i == 2 else 0)]
+        # 1) keep the crop in its optimal range (lexicographic, with tolerance),
         # 2) then minimise energy/carbon, risk and wear among those candidates
-        v_min = min(v for v, *_ in scored)
-        feasible = [row for row in scored if row[0] <= v_min + self.w.range_tolerance + 1e-9]
-        _, J, u, x1, ev1 = min(feasible, key=lambda row: row[1])
+        v_min = min(row[0] for row in pool)
+        feasible = [row for row in pool if row[0] <= v_min + self.w.range_tolerance + 1e-9]
+        _, J, u, x1, ev1, safety_key, safety_detail = min(feasible, key=lambda row: row[1])
+        reason = None
+        if safety_key[0] > 0:
+            reason = "모든 후보가 위험선을 넘는다고 예측됨: 위반이 가장 작은 후보 선택 (" + ", ".join(safety_detail["dangers"]) + ")"
+        elif safety_key[1] > 0:
+            reason = "모든 후보가 기준 범위 밖으로 예측됨: 이탈이 가장 작은 후보 선택 (" + ", ".join(safety_detail["outside"]) + ")"
+        hours_left = 24.0 - (ctx.time_h % 24.0) if getattr(ctx, "time_h", None) is not None else None
+        dli_lo = (self.criteria.bounds.get("dli") or (None, None))[0]
+        try:
+            dli_value = obs["DLI"] if (getattr(obs, "valid_mask", None) or {}).get("DLI", True) else None
+        except (KeyError, TypeError, ValueError):
+            dli_value = None
+        safety_info = {
+            "daylight": daylight,
+            "key": {"predicted_dangers": safety_key[0], "predicted_outside": safety_key[1],
+                    "deviation": safety_key[2], "unaddressed_observed": safety_key[3]},
+            "predicted": safety_detail,
+            "observed_outside": sorted(observed.outside),
+            "observed_dangers": sorted(observed.dangers),
+            "uncertain": {
+                "missing": sorted(observed.missing),
+                "not_predicted": sorted(n for n in observed.outside if PREDICTION_ROLES.get(n) != "learned"),
+            },
+            "dli": {
+                "value": dli_value,
+                "hours_left": hours_left,
+                "outlook": dli_outlook(float(dli_value), dli_lo, hours_left or 0.0, None)
+                if dli_value is not None else "unknown",
+            },
+            "reason": reason,
+        }
         self.prev = dict(u)
         return dict(u), {
             "mode": "optimize",
@@ -420,6 +531,7 @@ class FuzzyOptimizer(Controller):
             "n_candidates": len(candidates),
             "candidates": report,
             "precool": bool(plan),
+            "safety": safety_info,
         }
 
 

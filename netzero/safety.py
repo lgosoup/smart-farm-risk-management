@@ -6,10 +6,7 @@ from dataclasses import dataclass
 
 from hydroponic_env.rootzone import relative_humidity_pct, vapor_pressure_deficit_kpa
 
-
-def deviation(x, bounds):
-    lo, hi = bounds
-    return max(0, lo - x if lo is not None else 0, x - hi if hi is not None else 0)
+from .criteria import Criteria, deviation  # noqa: F401  (deviation re-exported)
 
 
 @dataclass(frozen=True)
@@ -61,18 +58,13 @@ class Safety:
         self.danger_h = self.today_danger_h = 0.0
         self.active = set()
         raw = crop.profile["raw_growth_params"]
-        self.bounds = dict(crop.optimal_ranges)
-        self.bounds.update(
-            air_day=raw["air_temp_optimal"],
-            air_night=raw["air_temp_night"],
-            humidity=raw["humidity_pct"],
-            water_temperature=raw["water_temp_range"],
-            do=raw["do_mg_l"],
-            pH=raw["ph_optimal"],
-            EC=raw["ec_vegetative"],
-            dli=raw["dli"],
-        )
-        self.limits = crop.profile.get("danger_limits", {})
+        for key in ("air_temp_optimal", "air_temp_night", "humidity_pct", "water_temp_range",
+                    "do_mg_l", "ph_optimal", "ec_vegetative", "dli"):
+            raw[key]  # the evaluation needs every bound; a missing one is an error, not a pass
+        # same bounds and danger lines as the controller (netzero.criteria)
+        self.criteria = Criteria.from_crop(crop)
+        self.bounds = dict(self.criteria.bounds)
+        self.limits = dict(self.criteria.limits)
         self.stats = defaultdict(float)
         self.run = defaultdict(float)
         self.failures = set()
@@ -85,7 +77,7 @@ class Safety:
         self.run[name] = self.run[name] + hours if delta else 0
         for suffix, x in [("_max_deviation", delta), ("_longest_h", self.run[name])]:
             self.stats[name + suffix] = max(self.stats[name + suffix], x)
-        if name in self.limits and deviation(value, self.limits[name]):
+        if name != "humidity" and self.criteria.is_danger(name, value):
             self.active.add(name)
             self.failures.add(name)
         return delta == 0
@@ -103,7 +95,7 @@ class Safety:
         )
         self.wet = self.wet + hours if wet else 0
         if self.limits:
-            if rh >= self.limits["humidity_ge"]:
+            if self.criteria.is_danger("humidity", rh):
                 self.active.add("humidity")
                 self.failures.add("humidity")
             if self.wet >= self.limits["wet_hours_ge"]:
