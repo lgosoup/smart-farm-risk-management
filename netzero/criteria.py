@@ -120,6 +120,20 @@ class Criteria:
         bounds = self.limits.get(name)
         return bounds is not None and deviation(value, tuple(bounds)) > 0  # type: ignore[arg-type]
 
+    def danger_excess(self, name: str, value: float, daylight: bool) -> float:
+        """How far past the danger line, normalised by the line itself (one-sided:
+        / |line|, two-sided: / line width). 0 when not past it. humidity: / its line."""
+        resolved = self.resolve(name, daylight)
+        if resolved == "humidity":
+            limit = self.limits.get("humidity_ge")
+            if limit is None or value < float(limit):  # type: ignore[arg-type]
+                return 0.0
+            return (value - float(limit)) / max(abs(float(limit)), 1e-3) + 1e-9  # type: ignore[arg-type]
+        bounds = self.limits.get(resolved)
+        if bounds is None:
+            return 0.0
+        return deviation(value, tuple(bounds)) / _scale(tuple(bounds))  # type: ignore[arg-type]
+
     def evaluate(self, readings: Mapping[str, Optional[float]], *, daylight: bool,
                  names: Optional[Tuple[str, ...]] = None) -> CriteriaResult:
         """readings use criteria names ("air" is resolved to air_day/air_night)."""

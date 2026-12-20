@@ -375,7 +375,8 @@ class FuzzyOptimizer(Controller):
         aggravated  observed outside its bounds and a running device pushes it further
                     out (also when another device pushes it back: opposite commands)
         uncertain   a running device acts on it but its reading is missing or the
-                    direction is unknown: never counted as safe"""
+                    direction is unknown: never counted as safe (a state can be both
+                    aggravated and uncertain; the confirmed aggravation ranks first)"""
         aggravated, uncertain = [], []
         for name in sorted(set(t for t, _ in CRITERIA_DIRECTIONS.values()) | {"air"}):
             if PREDICTION_ROLES.get(name) == "learned":
@@ -386,7 +387,10 @@ class FuzzyOptimizer(Controller):
             value = readings.get(name)
             if value is None or 0 in signs:
                 uncertain.append(name)
+            if value is None:
                 continue
+            # a device with a confirmed wrong sign is aggravation even when another
+            # device's direction is unknown
             needed = self._needed_sign(name, value, daylight)
             if needed != 0 and name in observed.outside and -needed in signs:
                 aggravated.append(name)
@@ -413,7 +417,9 @@ class FuzzyOptimizer(Controller):
             dangers |= res.dangers
             outside |= res.outside
             dev += (1.0 if k == 0 else 0.5) * sum(res.normalized.values())
-            danger_dev += (1.0 if k == 0 else 0.5) * sum(res.normalized.get(n, 0.0) for n in res.dangers)
+            # size past the danger line itself, not past the optimal range
+            danger_dev += (1.0 if k == 0 else 0.5) * sum(
+                self.criteria.danger_excess(n, float(r[n]), daylight) for n in res.dangers)
         unaddressed = sorted(
             name for name in observed.outside - set(LEARNED_CRITERIA)
             if not (PREDICTION_ROLES.get(name) == "direction_only"

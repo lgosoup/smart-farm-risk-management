@@ -1,6 +1,8 @@
 """11 관측 위험과 예측 위험의 우선순위: 관측된 위험을 키우는 직접 작용을 먼저 거른다."""
 from __future__ import annotations
 
+import pytest
+
 from netzero.controllers import SAFETY_KEY, make_controller
 from netzero.tests.test_safety_alignment import BASIL, _Obs, _ctx, _greenhouse, _obs
 
@@ -134,3 +136,50 @@ def test_b_monitor_path_idles_and_keeps_observed_safety():
         assert "air" in info["safety"]["observed_dangers"]
     else:
         assert not _running(u, HEATERS)
+
+
+# ---------------------------------------------------------------------------
+# seq 42 반려: 위험선 이탈 크기와 방향 불명 + 확인된 악화
+def test_danger_deviation_is_measured_from_the_danger_line():
+    from netzero.tests.test_safety_alignment import CRIT
+    # 바질 수온 위험선 30 °C: 30.01은 0.01/30 만큼만 넘는다 (적정 상한 27 기준이면 3.01/5)
+    assert CRIT.danger_excess("water_temperature", 30.01, True) == pytest.approx(0.01 / 30.0)
+    assert CRIT.danger_excess("water_temperature", 29.9, True) == 0.0
+    assert CRIT.danger_excess("air", 37.0, True) == pytest.approx(2.0 / (35.0 - 12.0))
+
+
+def test_danger_count_first_then_size_past_the_line():
+    from netzero.criteria import readings_from_observation
+    ctrl = make_controller("C", _greenhouse(), BASIL)
+    obs = _obs(water_temperature=29.0)
+    readings = readings_from_observation(obs)
+    observed = ctrl.criteria.evaluate(readings, daylight=True)
+
+    def key(*waters, **over):
+        states = [dict(obs, water_temperature=w, **over) for w in waters]
+        return ctrl._safety_key(states, {}, readings, observed, True, 20.0)[0]
+
+    i = SAFETY_KEY.index("danger_deviation")
+    slightly, far = key(30.01), key(31.5)
+    assert slightly[1] == far[1] == 1
+    assert slightly[i] == pytest.approx(0.01 / 30.0, abs=1e-4)
+    assert slightly < far
+    # 크기 역전: 위험선을 조금 넘는 후보(30.01)는 범위 이탈이 작아도 위험선을 안 넘는 후보보다 뒤
+    inside_line = key(29.99, EC=2.5)          # 수온 위험 없음, EC 범위 이탈은 더 큼
+    assert inside_line[1] == 0 and inside_line < slightly
+    assert inside_line[SAFETY_KEY.index("deviation")] > slightly[SAFETY_KEY.index("deviation")]
+
+
+def test_unknown_direction_does_not_hide_a_confirmed_aggravation():
+    from netzero.criteria import readings_from_observation
+    ctrl = make_controller("C", _greenhouse(), BASIL)
+    obs = _obs(air_temperature=37.0, water_temperature=21.0)
+    readings = readings_from_observation(obs)
+    observed = ctrl.criteria.evaluate(readings, daylight=True)
+    both = {"fuel_heater": 15.0, "vent_fan": 15.0}
+    acts = ctrl._observed_actions(both, readings, observed, True, None)     # 외기 불명
+    assert acts == {"aggravated": ["air"], "uncertain": ["air"]}
+    key, detail = ctrl._safety_key([obs], both, readings, observed, True, None)
+    assert key[0] == 1 and key[-1] == 1
+    fan_only = ctrl._safety_key([obs], {"vent_fan": 15.0}, readings, observed, True, None)[0]
+    assert fan_only[0] == 0 and fan_only < key
