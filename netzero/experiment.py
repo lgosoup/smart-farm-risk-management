@@ -705,6 +705,9 @@ def run_physical_episode(
         learning = dict(controller_adapter.last_learning)
         if learning.get("updated"):
             learning_summary["updated"] = int(learning_summary["updated"]) + 1
+            per_var = learning_summary.setdefault("variable_updates", {})
+            for var in learning.get("updated_vars") or ():
+                per_var[var] = per_var.get(var, 0) + 1  # type: ignore[union-attr]
         else:
             skipped = learning_summary["skipped"]
             reason = str(learning.get("reason", "unknown"))

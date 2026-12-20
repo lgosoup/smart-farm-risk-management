@@ -130,8 +130,15 @@ class Controller:
             self.last_update = {"updated": False, "reason": "학습 꺼짐"}
             return
         now = _at(ctx, 0)
-        self.model.update(obs, control, ctx.climate.outdoor_temp(now), ctx.climate.sun(now), obs_next)
-        self.last_update = {"updated": True, "time_h": now}
+        results = self.model.update(obs, control, ctx.climate.outdoor_temp(now), ctx.climate.sun(now), obs_next)
+        updated = sorted(var for var, r in results.items() if r.get("updated"))
+        # updated only when at least one variable was actually updated
+        self.last_update = {"updated": bool(updated), "time_h": now, "updated_vars": updated,
+                            "variables": {var: {k: v for k, v in r.items() if k != "error"}
+                                          for var, r in results.items()}}
+        if not updated:
+            self.last_update["reason"] = "모든 변수 제외"
+            self.model.note_skipped("all_variables_excluded")
 
     def set_facility(self, facility: Facility) -> None:
         self.facility = facility

@@ -54,6 +54,12 @@ class _VarModel:
     sq_err: float = 0.0
     missing: int = 0
     spike_skipped: int = 0
+    # numeric guards (step 16)
+    P0: Optional[np.ndarray] = None       # prior covariance of the current feature set
+    theta0: Optional[np.ndarray] = None   # prior coefficients
+    guard_rejected: int = 0               # updates undone because the result was not finite / not PSD
+    recoveries: int = 0                   # covariance reset to the prior
+    cov_capped: int = 0                   # covariance eigenvalues capped (forgetting windup)
 
 
 # a device output that never changes cannot be told apart from the bias term
@@ -61,6 +67,14 @@ NO_VARIATION_STD = 1e-6
 COLLINEAR_CORR = 0.98
 MIN_UPDATES_FOR_FIT = 30
 EXPRESSIVENESS_RESIDUAL_X_NOISE = 3.0
+
+# numeric guards (step 16). With forgetting lambda < 1 the covariance of a direction
+# the inputs never excite grows by 1/lambda per update (0.995: x1.6 per day of 15-min
+# steps, x10^76 per year). Its eigenvalues are capped at COV_CAP_X_PRIOR times the
+# largest prior variance, which ordinary (excited) inputs never reach.
+COV_CAP_X_PRIOR = 100.0
+PSD_TOLERANCE = 1e-9
+COEFFICIENT_LIMIT = 1e3   # |theta| above this is not a physical per-step effect
 
 
 class LearnedDynamics:
@@ -113,6 +127,10 @@ class LearnedDynamics:
                         P[i, i] = om.P[j, j]
             vm = _VarModel(var, feats, theta, P, names)
             vm.s1, vm.s2 = np.zeros(len(feats)), np.zeros((len(feats), len(feats)))
+            vm.P0 = np.diag((np.array(sd) / NOISE_SD[var]) ** 2)
+            vm.theta0 = np.array(prior, dtype=float)
+            if not self._covariance_ok(vm.P):
+                self._recover(vm)
             self.models[var] = vm
 
     # ------------------------------------------------------------------
@@ -155,35 +173,101 @@ class LearnedDynamics:
             return None
         return v if math.isfinite(v) else None
 
-    def update(self, x: Mapping[str, float], u: Mapping[str, float], outdoor: float, sun: float, x_next: Mapping[str, float]) -> None:
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _covariance_ok(P: np.ndarray) -> bool:
+        """Finite, symmetric and positive semi-definite (within tolerance)."""
+        if not np.all(np.isfinite(P)):
+            return False
+        if not np.allclose(P, P.T, rtol=1e-9, atol=1e-12):
+            return False
+        scale = max(1.0, float(np.max(np.abs(np.diag(P)))))
+        return float(np.min(np.linalg.eigvalsh((P + P.T) / 2.0))) >= -PSD_TOLERANCE * scale
+
+    @staticmethod
+    def _recover(vm: "_VarModel") -> None:
+        """Recovery policy: reset the covariance to the prior; keep the coefficients
+        if they are finite and bounded, otherwise return to the prior coefficients."""
+        vm.P = vm.P0.copy()
+        if not (np.all(np.isfinite(vm.theta)) and np.all(np.abs(vm.theta) <= COEFFICIENT_LIMIT)):
+            vm.theta = vm.theta0.copy()
+        vm.recoveries += 1
+
+    def _checked_covariance(self, vm: "_VarModel", P: np.ndarray) -> Optional[np.ndarray]:
+        """One eigen-decomposition: None if P is not finite or not PSD; otherwise P
+        with its eigenvalues capped at COV_CAP_X_PRIOR x the largest prior variance."""
+        if not np.all(np.isfinite(P)):
+            return None
+        w, V = np.linalg.eigh(P)
+        scale = max(1.0, float(np.max(np.abs(w))))
+        if float(np.min(w)) < -PSD_TOLERANCE * scale:
+            return None
+        cap = COV_CAP_X_PRIOR * float(np.max(np.diag(vm.P0)))
+        if float(np.max(w)) <= cap:
+            return P
+        vm.cov_capped += 1
+        P = (V * np.clip(w, 0.0, cap)) @ V.T
+        return (P + P.T) / 2.0
+
+    def update(self, x: Mapping[str, float], u: Mapping[str, float], outdoor: float, sun: float,
+               x_next: Mapping[str, float]) -> Dict[str, Dict[str, object]]:
+        """One RLS step per variable. Returns, per variable, whether it was updated
+        and, if not, why: missing_value, non_finite_feature, spike, numeric_guard.
+        n_updates counts transitions in which at least one variable was updated."""
+        results: Dict[str, Dict[str, object]] = {}
         if not self.learn:
-            return
+            return {var: {"updated": False, "reason": "learning_off"} for var in self.models}
+        any_updated = False
         for var, vm in self.models.items():
             # a missing reading is not a zero: skip this variable for this transition
             before, after = self._value(x, var), self._value(x_next, var)
             if before is None or after is None:
                 vm.missing += 1
+                results[var] = {"updated": False, "reason": "missing_value"}
                 continue
             phi = self._phi(vm, x, u, outdoor, sun)
             if not np.all(np.isfinite(phi)):
                 vm.missing += 1
+                results[var] = {"updated": False, "reason": "non_finite_feature"}
                 continue
+            # the stored covariance was checked when it was stored; only a value set
+            # from outside (or a corrupted one) can fail here
+            if not (np.all(np.isfinite(vm.P)) and np.all(np.isfinite(vm.theta))
+                    and np.all(np.abs(vm.theta) <= COEFFICIENT_LIMIT)):
+                self._recover(vm)
             y = after - before
             err = y - float(vm.theta @ phi)
             # robust: ignore implausible jumps (sensor spikes)
             if abs(err) > 6.0 * NOISE_SD[var] + 0.5 * abs(y):
                 vm.spike_skipped += 1
+                results[var] = {"updated": False, "reason": "spike", "error": err}
                 continue
+            Pphi = vm.P @ phi
+            denom = self.lam + float(phi @ Pphi)
+            k = Pphi / denom
+            theta = vm.theta + k * err
+            P = (vm.P - np.outer(k, Pphi)) / self.lam
+            P = (P + P.T) / 2.0
+            checked = self._checked_covariance(vm, P) if math.isfinite(denom) and denom > 0 else None
+            if (checked is None or not np.all(np.isfinite(theta))
+                    or np.any(np.abs(theta) > COEFFICIENT_LIMIT)):
+                # undo: keep the previous estimate (the update is not applied). If the
+                # covariance itself is broken, reset it so that learning can resume.
+                vm.guard_rejected += 1
+                if checked is None:
+                    self._recover(vm)
+                results[var] = {"updated": False, "reason": "numeric_guard"}
+                continue
+            vm.theta, vm.P = theta, checked
             vm.n += 1
             vm.s1 += phi
             vm.s2 += np.outer(phi, phi)
             vm.sq_err += err * err
-            Pphi = vm.P @ phi
-            denom = self.lam + float(phi @ Pphi)
-            k = Pphi / denom
-            vm.theta = vm.theta + k * err
-            vm.P = (vm.P - np.outer(k, Pphi)) / self.lam
-        self.n_updates += 1
+            results[var] = {"updated": True, "error": err}
+            any_updated = True
+        if any_updated:
+            self.n_updates += 1
+        return results
 
     # ------------------------------------------------------------------
     def coefficients(self) -> Dict[str, Dict[str, float]]:
@@ -246,7 +330,11 @@ class LearnedDynamics:
                 expressiveness = "suspect"
             else:
                 expressiveness = "ok"
+            eig = np.linalg.eigvalsh(vm.P) if np.all(np.isfinite(vm.P)) else np.array([math.nan])
             out[var] = {"updates": n, "missing": vm.missing, "spike_skipped": vm.spike_skipped,
+                        "guard_rejected": vm.guard_rejected, "recoveries": vm.recoveries,
+                        "cov_capped": vm.cov_capped, "cov_max_eigenvalue": float(np.max(eig)),
+                        "cov_min_eigenvalue": float(np.min(eig)),
                         "residual_rms": None if rms is None else round(rms, 6), "noise_sd": NOISE_SD[var],
                         "expressiveness": expressiveness, "collinear": collinear, "features": feats}
         out["_transitions"] = {"skipped": dict(self.skipped_transitions), "updates": self.n_updates}
