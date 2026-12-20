@@ -706,6 +706,9 @@ def run_physical_episode(
     support = config.state_support()
     metrics["fixed_states"] = sorted(k for k, v in support.items() if v == "fixed")  # type: ignore[assignment]
     metrics["unsupported_states"] = sorted(k for k, v in support.items() if v == "unsupported")  # type: ignore[assignment]
+    # e.g. sensor EC over a fixed EC25: it follows water temperature, not nutrient control
+    metrics["temperature_only_states"] = sorted(  # type: ignore[assignment]
+        k for k, v in support.items() if v == "temperature_only")
     area = facility.raw.get("cultivation_area_m2")
     load = totals["total_load_kwh"]
     requested = load + totals["unmet_load_kwh"]
@@ -815,6 +818,7 @@ def aggregate_physical_results(results: Sequence[EpisodeResult]) -> List[Dict[st
             "replicates": len(rows),
             "metrics": metric_stats,
             "fixed_states": rows[0].metrics.get("fixed_states"),
+            "temperature_only_states": rows[0].metrics.get("temperature_only_states"),
             "paired_vs_A": paired,
         })
     return out

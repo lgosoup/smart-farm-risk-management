@@ -155,7 +155,8 @@ def test_crop_ion_uptake_scales_with_area():
 def test_default_facility_marks_fixed_and_unsupported_states():
     cfg = config_from_netzero_facility(load_facility("evaluation_greenhouse"))
     support = cfg.state_support()
-    assert support["EC"] == "fixed" and support["pH"] == "fixed" and support["turbidity"] == "fixed"
+    assert support["EC25"] == "fixed" and support["pH"] == "fixed" and support["turbidity"] == "fixed"
+    assert support["EC_sensor"] == "temperature_only"     # fixed EC25 seen through temperature compensation
     assert support["ion_mass_g"] == "unsupported" and support["nutrient_dose_to_EC"] == "unsupported"
     assert support["water_temperature"] == "dynamic" and support["reservoir_volume_l"] == "dynamic"
     # 양액 펌프의 투입 부피는 연결하지만 이온 함량은 만들지 않는다
@@ -167,8 +168,32 @@ def test_default_facility_marks_fixed_and_unsupported_states():
 def test_configured_ions_make_ec_dynamic():
     env = _env({"ion_dose_g_per_unit": {"doser": {"N": 0.2}}, "ph_buffer_capacity_meq_l_per_ph": 5.0})
     support = env.config.state_support()
-    assert support["EC"] == support["pH"] == support["ion_mass_g"] == support["nutrient_dose_to_EC"] == "dynamic"
+    assert support["EC25"] == support["EC_sensor"] == support["pH"] == support["ion_mass_g"] == "dynamic"
+    assert support["nutrient_dose_to_EC"] == "dynamic"
     assert support["turbidity"] == "fixed"
+
+
+def test_dose_counts_toward_ec_only_through_ions_with_a_coefficient():
+    env = _env({"ion_dose_g_per_unit": {"doser": {"K": 0.2}}})        # EC factor only for "N"
+    assert env.config.state_support()["nutrient_dose_to_EC"] == "unsupported"
+    env.step({"doser": 50.0})
+    assert env.state.ion_mass_g["K"] > 0
+    # K has no conductivity coefficient: EC25 is N alone (no stock volume configured here)
+    assert env.state.reservoir_volume_l == 50.0
+    assert env.state.ec25_mS_cm == pytest.approx(N0 / 50.0)
+
+
+def test_water_temperature_alone_moves_sensor_ec_not_ec25():
+    readings = {}
+    for temp in (20.0, 30.0):
+        env = HydroponicEnvironment(EnvironmentConfig(facility_id="t", initial_water_temperature_c=temp))
+        observation, _ = env.reset(seed=0)
+        readings[temp] = (env.state.ec25_mS_cm, observation.values["EC"])
+        assert env.config.state_support()["EC25"] == "fixed"
+    (ec25_cold, ec_cold), (ec25_warm, ec_warm) = readings[20.0], readings[30.0]
+    assert ec25_cold == ec25_warm == 1.5
+    assert ec_cold == pytest.approx(1.5 * (1 + 0.019 * (20.0 - 25.0)))
+    assert ec_warm == pytest.approx(1.5 * (1 + 0.019 * (30.0 - 25.0)))
 
 
 def test_physical_episode_reports_kpis_and_fixed_states():
@@ -182,6 +207,7 @@ def test_physical_episode_reports_kpis_and_fixed_states():
     assert m["kpi_nutrient_ml"] is not None and "kpi_nutrient_ml" not in m["excluded"]
     assert m["kpi_drain_water_l"] == pytest.approx(round(m["liquid_discharge_l"], 3))
     assert m["water_out_l"] == pytest.approx(m["liquid_discharge_l"] + m["vapor_water_out_l"])
-    assert set(m["fixed_states"]) == {"EC", "pH", "turbidity"}
+    assert set(m["fixed_states"]) == {"EC25", "pH", "turbidity"}
+    assert m["temperature_only_states"] == ["EC_sensor"]
     assert "nutrient_dose_to_EC" in m["unsupported_states"]
-    assert result.episode_config["state_support"]["EC"] == "fixed"
+    assert result.episode_config["state_support"]["EC25"] == "fixed"

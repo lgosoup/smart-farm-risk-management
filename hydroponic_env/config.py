@@ -505,12 +505,19 @@ class EnvironmentConfig:
 
         dynamic: integrated from mass/energy balances; fixed: held at its initial
         value because no measured coefficient is configured (do not read it as a
-        control result); unsupported: not modelled.
+        control result); temperature_only: a fixed quantity shown through a
+        temperature correction, so it moves with water temperature alone;
+        unsupported: not modelled.
+
+        EC25 is the conductivity at 25 degC derived from ion masses. The sensor EC
+        is EC25 x (1 + coefficient x (water temperature - 25)).
         """
         reservoir = self.reservoir
         ions = bool(reservoir.initial_ions_g or reservoir.source_ions_g_per_l or reservoir.ion_dose_g_per_unit
                     or self.water_source.ion_concentration_g_per_l)
-        dosing_changes_ions = bool(reservoir.ion_dose_g_per_unit)
+        ec_ions = set(reservoir.ion_ec_factor_mS_cm_per_g_l)
+        dosed_ions = {ion for doses in reservoir.ion_dose_g_per_unit.values() for ion in doses}
+        ec25_dynamic = bool(ec_ions)
         return {
             "water_temperature": "dynamic",
             "air_temperature": "dynamic",
@@ -520,11 +527,13 @@ class EnvironmentConfig:
             "flow_ratio": "dynamic",
             "DO": "dynamic",
             "ion_mass_g": "dynamic" if ions else "unsupported",
-            "EC": "dynamic" if reservoir.ion_ec_factor_mS_cm_per_g_l else "fixed",
+            "EC25": "dynamic" if ec25_dynamic else "fixed",
+            "EC_sensor": "dynamic" if ec25_dynamic else (
+                "temperature_only" if reservoir.ec_temperature_coefficient_per_c > 0 else "fixed"),
             "pH": "dynamic" if reservoir.ph_buffer_capacity_meq_l_per_ph is not None else "fixed",
             "turbidity": "fixed",
-            "nutrient_dose_to_EC": "dynamic" if dosing_changes_ions and reservoir.ion_ec_factor_mS_cm_per_g_l
-            else "unsupported",
+            # a dose changes EC only through ions that have a conductivity coefficient
+            "nutrient_dose_to_EC": "dynamic" if dosed_ions & ec_ions else "unsupported",
         }
 
     LEGACY_AIR_DRY_MASS_KG = 1000.0
