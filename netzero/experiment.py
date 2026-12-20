@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import statistics
 import time
 from dataclasses import dataclass, field, replace
@@ -439,6 +440,7 @@ def run_physical_episode(
     hourly_weather: Optional[Sequence[WeatherPoint]] = None,
     energy_config: Optional[EnergyConfig] = None,
     water_temp_limit_c: Optional[float] = None,
+    grid_import_limit_w: Optional[float] = None,
 ) -> EpisodeResult:
     """Run a controller against the new substepped physical environment.
 
@@ -498,6 +500,13 @@ def run_physical_episode(
         events=scenario_events,
     )
     config = replace(config, grid_profile=scenario.grid)
+    if grid_import_limit_w is not None:
+        if not (math.isfinite(float(grid_import_limit_w)) and grid_import_limit_w >= 0):
+            raise ValueError("grid_import_limit_w must be a finite, non-negative number of watts")
+        config = replace(config, energy=replace(config.energy, grid_import_limit_w=float(grid_import_limit_w)))
+    for event in scenario.events:   # fail before the run, not in the middle of it
+        if event.kind == "grid_outage":
+            _check_supply(event.value, config.energy)
     adapter = NetZeroAdapter(
         facility,
         decision_interval_minutes=step_minutes,
@@ -594,9 +603,7 @@ def run_physical_episode(
         base_grid = scenario.grid_at(step)
         if base_grid is None:
             base_grid = GridPoint(scenario.weather_at(step).timestamp or f"step-{step}", 0.0, 0.0)
-        # grid_outage value = grid availability during the event (0 = outage, 0.5 = half supply)
-        supply = [min(1.0, max(0.0, event.value)) for event in active_events if event.kind == "grid_outage"]
-        step_grid = replace(base_grid, availability_fraction=min(supply)) if supply else base_grid
+        step_grid = _step_grid(base_grid, active_events, config.energy)
         current_grid = step_grid   # observable now: the controller sees the same current supply
         water_limits = [event.value for event in active_events if event.kind == "water_restriction"]
         water_limit = min(water_limits) if water_limits else None
@@ -940,6 +947,28 @@ def _print_table(rows: Sequence[Mapping[str, object]]) -> None:
         print("  ".join(str(r[c]).ljust(widths[c]) for c in cols))
 
 
+def _check_supply(availability: float, energy: EnergyConfig) -> float:
+    """Grid availability of a supply event: 0 = outage, 0 < a < 1 = partial supply.
+
+    Partial supply scales the grid import limit (hydroponic_env.energy): without a
+    finite limit any availability above 0 is still unlimited, so it is refused."""
+    value = float(availability)
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError(f"grid availability must be in [0, 1], got {availability!r}")
+    if 0.0 < value < 1.0 and energy.grid_import_limit_w is None:
+        raise ValueError("partial grid supply needs a finite grid import limit (--grid-import-limit-w)")
+    return value
+
+
+def _step_grid(base_grid: GridPoint, active_events: Sequence[ScenarioEvent], energy: EnergyConfig) -> GridPoint:
+    """The grid as it is now: the lowest of the scenario's own availability and the
+    active supply events. An event never raises an already lower availability."""
+    supply = [_check_supply(event.value, energy) for event in active_events if event.kind == "grid_outage"]
+    if not supply:
+        return base_grid
+    return replace(base_grid, availability_fraction=min(base_grid.availability_fraction, *supply))
+
+
 def _parse_scenario_event(raw: str) -> ScenarioEvent:
     body, _, when = raw.partition("@")
     if not when:
@@ -952,6 +981,8 @@ def _parse_scenario_event(raw: str) -> ScenarioEvent:
     if kind == "grid_outage":
         # grid_outage@step[:duration] = no supply; grid_outage:<availability 0..1>@... = partial supply
         availability = float(parts[1]) if len(parts) > 1 else 0.0
+        if not math.isfinite(availability) or not 0.0 <= availability <= 1.0:
+            raise ValueError(f"grid_outage availability must be in [0, 1]: {raw}")
         return ScenarioEvent(step, kind, value=availability, duration_steps=duration)
     if kind == "water_restriction":
         return ScenarioEvent(step, kind, value=float(parts[1]), duration_steps=duration)
@@ -982,6 +1013,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     help="physical timeline: grid_outage[:<availability>]@step[:duration], water_restriction:<L/h>@step[:duration], degrade:<device>:<factor>@step, remove:<device>@step, sensor_<fault>:<id>[:value]@step[:duration]")
     ap.add_argument("--physics-step-minutes", type=int, default=5, help="physical simulator substep; supports 1, 2, or 5")
     ap.add_argument("--solar-peak-w-m2", type=float, default=800.0)
+    ap.add_argument("--grid-import-limit-w", type=float, default=None,
+                    help="grid connection limit in W (physical); required for partial supply events grid_outage:<0..1>")
     # physical simulator: item 2/6 research options (협업/계약.md 1.5)
     ap.add_argument("--hp-curve", choices=sorted(HP_CURVE_SCALE), default="typical",
                     help="heat pump COP curve: premium x1.0 / typical x0.85 / budget x0.70")
@@ -1047,6 +1080,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             scenario_events=tuple(converted_events + scenario_events),
             physics_step_minutes=args.physics_step_minutes,
             solar_peak_w_m2=args.solar_peak_w_m2,
+            grid_import_limit_w=args.grid_import_limit_w,
             with_trace=not args.no_series,
             hp_curve=args.hp_curve,
             aeration_scale=args.aeration_scale,
