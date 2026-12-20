@@ -21,11 +21,12 @@ if str(_FUZZY_DIR) not in sys.path:
 import config as _fz_config  # noqa: E402  (fuzzyLogic/config.py)
 from fuzzify import fuzzify_inputs  # noqa: E402
 from inference import infer  # noqa: E402
+from labels import risk_label_english  # noqa: E402
 
 PROFILES_DIR = _ROOT / "smartfarm" / "crop_profile" / "profiles"
 
 FUZZY_VARS = ("water_temperature", "pH", "EC", "flow_ratio", "turbidity")
-ALERT_LABELS = {"경고", "위험", "긴급"}
+ALERT_LABELS = {"Warning", "Danger", "Emergency"}
 
 
 @dataclass(frozen=True)
@@ -36,7 +37,7 @@ class Evaluation:
 
     @property
     def is_alert(self) -> bool:
-        return self.risk_label in ALERT_LABELS
+        return risk_label_english(self.risk_label) in ALERT_LABELS
 
 
 class CropModel:

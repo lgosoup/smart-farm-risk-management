@@ -19,9 +19,9 @@ from netzero.facility import load_facility
 from netzero.fuzzy import get_crop_model
 from netzero.grid import load_grid
 from netzero.simulator import load_climate
-from netzero.experiment import EpisodeResult, summary_rows
+from netzero.experiment import EpisodeResult, run_physical_episode, run_episode, summary_rows
 from hydroponic_env.metrics import paired_seed_differences, summarize_samples
-from hydroponic_env.scenarios import build_climate_scenario
+from hydroponic_env.scenarios import ScenarioEvent, build_climate_scenario
 from hydroponic_env.validation import (
     deterministic_replay,
     integrated_timestep_convergence,
@@ -38,6 +38,28 @@ from hydroponic_env.units import (
 
 
 class PhysicalMilestoneTests(unittest.TestCase):
+    def test_legacy_fixed_seed_baseline_and_physical_scenario_trace(self):
+        legacy = run_episode("small_rack", "A", days=1, seed=7)
+        self.assertAlmostEqual(legacy.metrics["energy_kwh"], 1.0778, places=4)
+
+        physical = run_physical_episode(
+            "small_rack",
+            "A",
+            days=1,
+            seed=7,
+            scenario_events=(
+                ScenarioEvent(0, "grid_outage", duration_steps=1),
+                ScenarioEvent(0, "sensor_dropout", target="water_temperature", duration_steps=1),
+                ScenarioEvent(2, "remove_device", target="vent_fan"),
+            ),
+            with_trace=True,
+        )
+        trace = physical.environment_trace
+        self.assertEqual(len(trace), 96)
+        self.assertEqual(trace[0]["exogenous"]["grid"]["availability_fraction"], 0.0)
+        self.assertFalse(trace[0]["observation"]["valid_mask"]["water_temperature"])
+        self.assertEqual(trace[2]["exogenous"]["events"][0]["kind"], "remove_device")
+
     def test_substeps_land_exactly_on_decision_boundary(self):
         config = EnvironmentConfig(facility_id="fractional-step", physics_step_minutes=2)
         env = HydroponicEnvironment(config)

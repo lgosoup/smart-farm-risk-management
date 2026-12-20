@@ -70,7 +70,7 @@ VISION_CAPTURE_REQUEST_PATH = DATA_DIR / "vision_capture_request.json"
 # ── 스케줄 설정 ───────────────────────────────────────────────────────────────
 EVAL_INTERVAL_MINUTES = 60
 BANDIT_HOUR           = 3        # 03:00에 밴딧 실행
-ALERT_LEVELS          = {"경고", "위험", "긴급"}
+ALERT_LEVELS          = {"경고", "위험", "긴급", "Warning", "Danger", "Emergency"}
 
 # ── 로깅 ──────────────────────────────────────────────────────────────────────
 # import 시점에는 핸들러를 달지 않는다 (테스트/다른 모듈에서 import할 때 로그 파일 생성·

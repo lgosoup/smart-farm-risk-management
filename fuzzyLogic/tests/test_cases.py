@@ -75,6 +75,8 @@ def test_alert_escalation_action_key():
     )
     assert packet["risk"]["risk_label"] == "위험"
     assert packet["action_key"] == "긴급"
+    assert packet["risk"]["risk_label_en"] == "Danger"
+    assert packet["action_key_en"] == "Emergency"
 
 
 def test_driver_end_to_end_packet_fields():
@@ -83,3 +85,7 @@ def test_driver_end_to_end_packet_fields():
     assert "risk" in packet and "rules_fired_topN" in packet
     assert "timeseries" in packet and "sensor_integrity" in packet and "recommendations" in packet
     assert packet["risk"]["risk_label"] in {"매우안정", "안정", "경계", "주의", "경고", "위험"}
+    assert packet["risk"]["risk_label_en"] in {
+        "Very Stable", "Stable", "Watch", "Caution", "Warning", "Danger"
+    }
+    assert "action_key_en" in packet

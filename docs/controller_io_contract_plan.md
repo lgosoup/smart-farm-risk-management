@@ -2,7 +2,7 @@
 
 ## Status
 
-Phases 0-4 implemented and exercised. Phase 5 broader compatibility/leakage testing remains. Results are tracked in `controller_io_contract_report.md`.
+Phases 0-5 focused compatibility/leakage work implemented and exercised. The repository-wide pytest suite remains unrun because pytest is not installed in `~/venv`. Results are tracked in `controller_io_contract_report.md`.
 
 ## Objective
 
@@ -172,16 +172,19 @@ The environment owns feasibility and safety. It reports each device command as r
 
 ### Phase 5 - Compatibility and Leakage Tests
 
-- [ ] Test unknown device IDs, unavailable devices, omitted commands, hold/default semantics, invalid units/ranges, NaN/inf, and battery mutual exclusion.
-- [ ] Test missing/stale sensor handling without treating zero as missing.
-- [ ] Test that evaluation truth and `simulator_truth` never appear in controller context or feedback.
-- [ ] Test that unissued future weather/grid values cannot be read, including midnight and forecast-expiry boundaries.
-- [ ] Test deterministic replay, JSON serialization, version mismatch errors, and both environment adapters.
-- [ ] Record legacy-versus-contract behavior on fixed seeds before changing controller policy behavior.
-- [ ] Run comparisons through the existing `netzero.experiment` modes and verify event timing, metric aggregation, traces, and paired-seed grouping are unchanged for legacy runs.
-- [ ] Run focused contract tests with `~/venv/bin/python -m unittest discover -s hydroponic_env/tests -v`; run the established repository suite through `~/venv` when its test runner is installed there.
+- [x] Test unknown device IDs, unavailable devices, omitted commands, hold/default semantics, invalid units/ranges, NaN/inf, and battery mutual exclusion.
+- [x] Test missing/stale sensor handling without treating zero as missing.
+- [x] Test that evaluation truth and `simulator_truth` never appear in controller context or feedback payloads.
+- [x] Test that unissued future weather/grid values cannot be read, including midnight and forecast-expiry boundaries.
+- [x] Test deterministic replay, JSON serialization, version mismatch errors, and both environment adapters.
+- [x] Record legacy-versus-contract behavior on fixed seeds before changing controller policy behavior.
+- [x] Run comparisons through the existing `netzero.experiment` modes and verify event timing, metric aggregation, traces, and paired-seed grouping are unchanged for legacy runs.
+- [x] Run focused contract tests with `~/venv/bin/python -m unittest discover -s hydroponic_env/tests -v`.
+- [ ] Run the established repository pytest suite through `~/venv` (pytest is not installed in that environment).
 
-**Exit:** the contract test suite passes for all supported controllers and both environments; migration differences are recorded.
+**Status:** Focused Phase 5 complete; repository-wide pytest suite remains unrun because `~/venv` lacks pytest.
+
+**Exit:** the contract test suite passes for all supported controllers and both environments; migration differences are recorded, with the full repository suite still required when pytest is available in `~/venv`.
 
 ## Migration Order
 

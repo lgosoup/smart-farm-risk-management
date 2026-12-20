@@ -2,7 +2,7 @@
 
 ## Status
 
-**Phases 0-4 implemented and exercised.** Schema v1.0 is wired into both existing experiment paths through boundary adapters. Phase 5 broader compatibility/leakage testing remains.
+**Phases 0-5 focused work implemented and exercised.** Schema v1.0 is wired into both existing experiment paths through boundary adapters. The focused Phase 5 suite passes; the repository-wide pytest suite remains unrun because pytest is absent from `~/venv`.
 
 ## Baseline Audit
 
@@ -42,17 +42,20 @@ Update this section when work starts:
 
 Record the exact test command/environment and results here:
 
-- Contract tests: `~/venv/bin/python -m unittest discover -s hydroponic_env/tests -v` — 28 tests passed, including contract and adapter tests.
+- Contract tests: `~/venv/bin/python -m unittest discover -s hydroponic_env/tests -v` — 33 tests passed, including contract, adapter, boundary, leakage, and event-trace tests.
 - Existing runner flow preserved: A/B/C/D one-step tests pass against both adapters; one-day A/B/C/D runs completed in both modes; no third loop was introduced.
 - Controller/environment adapter tests: legacy seed 7 threshold remained at `1.0778 kWh`, matching the pre-bridge baseline. Physical A/B/C/D one-day run completed with seed 17.
 - Forecast-leakage tests: DTO rejects forecasts issued after decision time; both runner paths now receive only issued-time-filtered forecast views.
 - Legacy fixed-seed comparison: seed 7 small-rack A, one day, safe-range `100%`, energy `1.0778 kWh` before/after bridge.
 - Full-run smoke: ran separately with `--environment legacy` and `--environment physical`, each using `--facility small_rack --controllers A B C D --days 1 --seed 17 --replicates 1 --no-series`; both completed.
+- Phase 5 run: `~/venv/bin/python -m unittest discover -s hydroponic_env/tests -v` — 33 tests passed.
+- Repository-wide test runner check: `~/venv/bin/python -m pytest --version` failed with `No module named pytest`; no system/global Python was substituted.
 - Known failures or deferred items:
 - Built-in controller methods remain legacy APIs inside `LegacyControllerAdapter`; only `SafeDefaultController` implements the v1 DTO API natively.
 - C/D RLS autonomous drift priors and uncertainty scale by `decision_minutes / 60`; device-effect priors retain their facility command units. This is a timestep adjustment, not facility calibration.
 - Legacy controller code can inspect validity via `LegacyObservationView.valid_mask`; this is not a typed-native controller migration.
 - Forecast values in demo scenarios remain perfect-profile assumptions, not measured forecast-error performance.
+- The full existing pytest suite has not been run because pytest is unavailable in the requested virtual environment.
 
 ### One-Day Controller Smoke Results (Seed 17)
 
@@ -66,16 +69,5 @@ These are integration smoke values for `small_rack`, `basil`, `summer_south`, an
 | D carbon-aware | 100% | 0.9391 | 100% | 0.6287 |
 
 The B result is low in-range time because that controller only acts at alert level; it is recorded as an observed one-day outcome, not a general ranking. A/B/C/D also completed a one-decision adapter test against both environments. The native `SafeDefaultController` was tested separately.
-
-### One-Day Smoke Results (Seed 17)
-
-These values verify that every controller completed the runner path; they are not a paired performance claim because the two environments use different dynamics and assumed parameters.
-
-| Controller | Legacy safe-range | Legacy kWh | Physical safe-range | Physical kWh |
-|---|---:|---:|---:|---:|
-| A threshold | 100% | 1.2621 | 100% | 0.8970 |
-| B alert-only | 4.17% | 0.0984 | 6.25% | 0.1635 |
-| C learned | 100% | 0.9666 | 100% | 0.6117 |
-| D carbon-aware | 100% | 0.9391 | 100% | 0.6287 |
 
 The low B safe-range fraction is an observed result of its alert-only strategy in this one-day run. It is recorded as-is, not interpreted as a general ranking. Each result uses one seed and assumed physical parameters.

@@ -9,6 +9,7 @@ import streamlit as st
 
 import matplotlib as mpl
 from matplotlib import font_manager
+from labels import membership_label_english
 
 BASE_DIR = Path(__file__).resolve().parent / "fuzzyLogic"
 if str(BASE_DIR) not in sys.path:
@@ -31,13 +32,13 @@ HISTORY_INPUTS_PATH = Path(__file__).resolve().parent / "data" / "history_inputs
 DEFAULT_INPUTS_PATH = Path(__file__).resolve().parent / "data" / "inputs.json"
 
 VAR_INFO = {
-    "water_temperature": {"label": "수온", "unit": "°C", "cmap": "YlOrRd"},
+    "water_temperature": {"label": "Water Temperature", "unit": "°C", "cmap": "YlOrRd"},
     "pH": {"label": "pH", "unit": "", "cmap": "Greens"},
     "EC": {"label": "EC", "unit": "mS/cm", "cmap": "Purples"},
-    "flow_ratio": {"label": "유량비", "unit": "", "cmap": "Oranges"},
-    "turbidity": {"label": "탁도", "unit": "NTU", "cmap": "Greys"},
-    "air_temperature": {"label": "공기 온도", "unit": "°C", "cmap": "RdPu"},
-    "humidity": {"label": "습도", "unit": "%", "cmap": "Blues"},
+    "flow_ratio": {"label": "Flow Ratio", "unit": "", "cmap": "Oranges"},
+    "turbidity": {"label": "Turbidity", "unit": "NTU", "cmap": "Greys"},
+    "air_temperature": {"label": "Air Temperature", "unit": "°C", "cmap": "RdPu"},
+    "humidity": {"label": "Humidity", "unit": "%", "cmap": "Blues"},
 }
 
 
@@ -242,47 +243,7 @@ def _score_membership_table(score_membership: Dict[str, float]) -> Dict[str, flo
 
 
 def _display_label(label: str) -> str:
-    # 키는 fuzzyLogic/config.py(+crop_config 오버라이드)의 실제 라벨 문자열이어야 한다.
-    # (이전 버전은 키가 인코딩 깨진 문자열이라 어떤 라벨과도 일치하지 않았음)
-    label_map = {
-        # risk/output labels
-        "매우안정": "매우 안전",
-        "안정": "안전",
-        "경계": "경계",
-        "주의": "주의",
-        "경고": "경고",
-        "위험": "위험",
-        # water temperature
-        "매우낮음": "매우 낮음",
-        "낮음": "낮음",
-        "안정(최적)": "적정(최적)",
-        "경계(상승)": "경계(고온)",
-        "경고(고온)": "경고(고온)",
-        "위험(급고온)": "위험(극고온)",
-        # pH
-        "강산성(위험)": "강산성(위험)",
-        "약산성(경고–주의)": "약산성(경계)",
-        "약알칼리(경고–주의)": "약알칼리(경계)",
-        "강알칼리(위험)": "강알칼리(위험)",
-        # flow ratio
-        "정체(위험)": "정체(위험)",
-        "매우낮음(경고)": "매우 낮음(경고)",
-        "낮음(주의)": "낮음(주의)",
-        "과다(주의)": "과다(주의)",
-        # EC / air temperature / humidity
-        "높음(경고)": "높음(경고)",
-        "매우높음(위험)": "매우 높음(위험)",
-        "안정(적정)": "적정",
-        "적정": "적정",
-        "높음(주의)": "높음(주의)",
-        # turbidity
-        "맑음(안정)": "맑음(적정)",
-        "약간 탁함(경계)": "약간 탁함(경계)",
-        "탁함(주의)": "탁함(주의)",
-        "매우 탁함(경고)": "매우 탁함(경고)",
-        "극도로 탁함(위험)": "극도로 탁함(위험)",
-    }
-    return label_map.get(label, label)
+    return membership_label_english(label)
 
 
 def _display_map_dict(values: Dict[str, float]) -> Dict[str, float]:
@@ -300,58 +261,58 @@ def _memberships_table(memberships: Dict[str, float]) -> List[Dict[str, object]]
 def _label_color(label: str) -> str:
     disp = _display_label(label)
     # Safe/ideal
-    if any(k in disp for k in ["안전", "안정", "적정", "최적", "목표", "맑음"]):
+    if any(k in disp for k in ["Very Stable", "Stable", "Optimal", "Clear"]):
         return "#2E7D32"  # green
     # Boundary / caution
-    if any(k in disp for k in ["경계", "주의"]):
+    if any(k in disp for k in ["Watch", "Caution"]):
         return "#F9A825"  # amber
     # Warning / danger
-    if "경고" in disp:
+    if "Warning" in disp:
         return "#EF6C00"  # orange
-    if any(k in disp for k in ["위험", "치명", "극"]):
+    if any(k in disp for k in ["Danger", "Emergency", "Critical", "Extremely"]):
         return "#C62828"  # red
     # Low/High extremes (tend to be riskier than neutral)
-    if any(k in disp for k in ["매우 낮음", "낮음", "과다", "높음"]):
+    if any(k in disp for k in ["Very Low", "Low", "Excessive", "High"]):
         return "#D32F2F"  # red-ish
     return "#546E7A"  # fallback gray-blue
 
 
 def _rule_name(rule_id: str) -> str:
     mapping = {
-        "R2": "고수온 극고",
-        "R3": "유량 정체",
-        "R4": "pH 극단",
-        "R5": "탁도 극심",
-        "R6": "고수온+저유량",
-        "R7": "고EC+저유량",
-        "R8": "저유량+탁도상승",
-        "R9": "고EC+유량경계",
-        "R10": "수온/유량 경계",
-        "R11": "복합 경계",
-        "R12": "경고 누적 승격",
-        "R13": "전반 최적",
-        "R14": "기본 최적",
-        "R16": "고수온 경고",
-        "R17": "저유량 경고",
-        "R18": "탁도 경고",
-        "R19": "고EC 경고",
-        "R20": "pH 경계",
-        "R21": "고EC 위험",
-        "R22": "수온 경계",
-        "R23": "수온 낮음",
-        "R24": "수온 매우낮음",
-        "R25": "유량 경계",
-        "R26": "유량 낮음",
-        "R27": "유량 과다",
-        "R28": "탁도 주의",
-        "R29": "EC 낮음",
-        "R30": "EC 매우낮음",
-        "DELTA": "급변 플래그",
-        "TS_TREND": "추세 플래그",
-        "TS_VOL": "변동성 플래그",
-        "TS_PERSIST": "지속 플래그",
-        "TS_SPIKE": "스파이크 플래그",
-        "TS_RECOVERY_FAIL": "회복실패 플래그",
+        "R2": "Critical Water Temperature",
+        "R3": "Flow Stagnation",
+        "R4": "Extreme pH",
+        "R5": "Extreme Turbidity",
+        "R6": "High Temperature + Low Flow",
+        "R7": "High EC + Low Flow",
+        "R8": "Low Flow + Rising Turbidity",
+        "R9": "High EC + Borderline Flow",
+        "R10": "Borderline Temperature / Flow",
+        "R11": "Combined Borderline Conditions",
+        "R12": "Repeated Warning Escalation",
+        "R13": "Overall Optimal",
+        "R14": "Default Optimal",
+        "R16": "High Temperature Warning",
+        "R17": "Low Flow Warning",
+        "R18": "Turbidity Warning",
+        "R19": "High EC Warning",
+        "R20": "Borderline pH",
+        "R21": "High EC Danger",
+        "R22": "Borderline Temperature",
+        "R23": "Low Temperature",
+        "R24": "Very Low Temperature",
+        "R25": "Borderline Flow",
+        "R26": "Low Flow",
+        "R27": "Excessive Flow",
+        "R28": "Turbidity Caution",
+        "R29": "Low EC",
+        "R30": "Very Low EC",
+        "DELTA": "Rapid-Change Flag",
+        "TS_TREND": "Trend Flag",
+        "TS_VOL": "Variability Flag",
+        "TS_PERSIST": "Persistence Flag",
+        "TS_SPIKE": "Spike Flag",
+        "TS_RECOVERY_FAIL": "Recovery-Failure Flag",
     }
     return mapping.get(rule_id, rule_id)
 
@@ -698,7 +659,7 @@ def main() -> None:
 
     st.subheader("퍼지 멤버십 결과")
     _FUZZY_VARS = ["water_temperature", "pH", "EC", "flow_ratio", "turbidity", "air_temperature", "humidity"]
-    _TAB_NAMES = ["수온", "pH", "EC", "유량비", "탁도", "공기온도", "습도"]
+    _TAB_NAMES = ["Water Temperature", "pH", "EC", "Flow Ratio", "Turbidity", "Air Temperature", "Humidity"]
     tabs = st.tabs(_TAB_NAMES)
     for tab, var in zip(tabs, _FUZZY_VARS):
         with tab:

@@ -62,6 +62,45 @@ def test_flow_zero_is_danger_not_fallback():
     assert any(r["rule_id"] == "R3" for r in fired)
 
 
+def test_user_facing_risk_labels_have_english_names_and_keep_legacy_aliases():
+    from labels import is_alarm_label, membership_label_english, risk_label_english
+
+    assert risk_label_english("경고") == "Warning"
+    assert risk_label_english("위험") == "Danger"
+    assert risk_label_english("긴급") == "Emergency"
+    assert risk_label_english("Warning") == "Warning"
+    assert all(is_alarm_label(label) for label in ("경고", "위험", "긴급", "Warning", "Danger", "Emergency"))
+    assert not is_alarm_label("Caution")
+    assert membership_label_english("안정(최적)") == "Optimal"
+    assert membership_label_english("약산성(경고–주의)") == "Slightly Acidic (Caution)"
+
+
+def test_reward_uses_english_severity_names_and_explains_alarm_rate_deviation(monkeypatch, tmp_path):
+    from improvement import reward as reward_module
+
+    monkeypatch.setattr(reward_module, "_import_vision", lambda: lambda _path: None)
+    packets = [
+        {"action_key": "Stable", "action_key_en": "Warning", "risk": {"risk_score": 10.0}},
+        {"action_key": "위험", "risk": {"risk_score": 20.0}},
+        {"action_key": "Emergency", "risk": {"risk_score": 20.0}},
+        {"action_key": "Stable", "risk": {"risk_score": 20.0}},
+    ]
+
+    reward_value, details = reward_module.compute_reward(
+        recent_packets=packets,
+        vision_capture_dir=str(tmp_path),
+    )
+
+    assert details["alarm_levels"] == ["Warning", "Danger", "Emergency"]
+    assert details["target_alarm_rate"] == {"minimum": 0.05, "maximum": 0.25}
+    assert details["alarm_rate"] == 0.75
+    assert details["alarm_rate_deviation"] == 0.5
+    assert details["rate_penalty"] == 2.0
+    assert details["mean_absolute_risk_score_change"] == pytest.approx(10.0 / 3.0)
+    assert details["jump_penalty"] == pytest.approx(1.0 / 6.0)
+    assert reward_value == pytest.approx(-7.0 / 6.0)
+
+
 def test_ph_zero_is_danger_not_fallback():
     _, (score, label, _, _, fired) = _infer(pH=0.0)
     assert label == "위험"

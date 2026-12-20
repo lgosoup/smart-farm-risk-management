@@ -5,6 +5,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+try:
+    from labels import is_alarm_label
+except ImportError:  # support importing as fuzzyLogic.improvement.reward
+    from fuzzyLogic.labels import is_alarm_label
+
 _DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 # 프로젝트 루트(= smartfarm/ 패키지가 있는 폴더). 예전에는 한 단계 더 위(상위 폴더)를 가리켜
 # smartfarm.vision을 찾지 못하고 항상 휴리스틱 보상으로 떨어졌다.
@@ -40,16 +45,22 @@ def compute_reward(
         vision_result = compute_vision_reward(vision_capture_dir)
         if vision_result is not None:
             reward, details = vision_result
-            log.info("비전 보상 계산 완료: composite=%.4f reward=%.4f", details.get("composite", 0), reward)
+            details = {
+                **details,
+                "source": "vision",
+                "reward_method": "plant image color and temporal health",
+                "alarm_levels": ["Warning", "Danger", "Emergency"],
+            }
+            log.info("Vision reward calculated: composite=%.4f reward=%.4f", details.get("composite", 0), reward)
             return reward, details
     except Exception as e:
-        log.warning("비전 보상 계산 실패 (%s) — 휴리스틱으로 fallback", e)
+        log.warning("Vision reward failed (%s); falling back to heuristic", e)
 
     # Priority 2: heuristic fallback
     labels: List[str] = []
     scores: List[float] = []
     for p in recent_packets:
-        ak = p.get("action_key")
+        ak = p.get("action_key_en", p.get("action_key"))
         if isinstance(ak, str):
             labels.append(ak)
         risk = p.get("risk") if isinstance(p.get("risk"), dict) else {}
@@ -58,7 +69,7 @@ def compute_reward(
             scores.append(float(rs))
 
     n = max(len(labels), 1)
-    alarm_like = sum(1 for x in labels if x in {"경고", "위험", "긴급"})
+    alarm_like = sum(1 for x in labels if is_alarm_label(x))
     alarm_rate = alarm_like / n
 
     # stability: penalize large score jumps
@@ -68,19 +79,20 @@ def compute_reward(
     mean_jump = sum(diffs) / max(len(diffs), 1)
 
     lo, hi = target_alarm_rate
-    rate_penalty = 0.0
-    if alarm_rate < lo:
-        rate_penalty = (lo - alarm_rate) * 4.0
-    elif alarm_rate > hi:
-        rate_penalty = (alarm_rate - hi) * 4.0
+    alarm_rate_deviation = max(lo - alarm_rate, 0.0, alarm_rate - hi)
+    rate_penalty = alarm_rate_deviation * 4.0
 
     jump_penalty = (mean_jump / 20.0)  # normalize
     reward = 1.0 - rate_penalty - jump_penalty
 
     return reward, {
         "source": "heuristic",
+        "reward_method": "alarm-rate target band and risk-score stability",
+        "alarm_levels": ["Warning", "Danger", "Emergency"],
+        "target_alarm_rate": {"minimum": lo, "maximum": hi},
         "alarm_rate": alarm_rate,
-        "mean_risk_jump": mean_jump,
+        "alarm_rate_deviation": alarm_rate_deviation,
+        "mean_absolute_risk_score_change": mean_jump,
         "rate_penalty": rate_penalty,
         "jump_penalty": jump_penalty,
     }

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 from explain import build_evidence_packet
+from labels import risk_label_english
 from fuzzify import (
     compute_delta_flags,
     compute_integrity_flags,
@@ -164,6 +165,10 @@ def run_assessment(
         recent_risk_labels=list(recent_risk_labels or []),
         alert_policy=cfg.get("alert_policy"),
     )
+    # Keep Korean IDs for existing rule/controller/history compatibility and
+    # provide explicit English display fields for users and downstream reports.
+    packet["risk"]["risk_label_en"] = risk_label_english(str(packet["risk"]["risk_label"]))
+    packet["action_key_en"] = risk_label_english(str(packet.get("action_key", "")))
     # 실제로 퍼지화에 쓴 EC 모드(작물 설정으로 바뀌었을 수 있음). 제어 최적화가 같은 모드를 쓰도록 남긴다.
     packet["ec_mode"] = ec_mode
 

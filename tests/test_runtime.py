@@ -373,7 +373,7 @@ def test_display_label_covers_config_labels(st_app):
     src = (ROOT / "streamlit_app.py").read_text(encoding="utf-8")
     missing = [lbl for lbl in labels if f'"{lbl}":' not in src]
     assert not missing, f"labels missing from _display_label map: {missing}"
-    assert st_app._display_label("매우안정") == "매우 안전"
+    assert st_app._display_label("매우안정") == "Very Stable"
     assert st_app._label_color("매우안정") == "#2E7D32"
 
 

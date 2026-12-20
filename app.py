@@ -108,10 +108,10 @@ def _print_human_readable(obj: dict) -> None:
 
 def _print_fuzzy_summary(packet: dict) -> None:
     risk = packet.get("risk") or {}
-    print(f"\n[상태] {packet.get('action_key', '알수없음')}")
+    print(f"\n[Status] {packet.get('action_key_en', packet.get('action_key', 'Unknown'))}")
     score = risk.get("risk_score")
     if isinstance(score, (int, float)):
-        print(f"- 위험 점수: {score:.1f} ({risk.get('risk_label', '-')})")
+        print(f"- Risk score: {score:.1f} ({risk.get('risk_label_en', risk.get('risk_label', '-'))})")
     for r in (packet.get("rules_fired_topN") or [])[:3]:
         if isinstance(r, dict) and r.get("human_readable_reason"):
             print(f"- {r['human_readable_reason']}")

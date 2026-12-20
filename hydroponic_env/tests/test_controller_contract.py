@@ -153,6 +153,31 @@ class ControllerContractTests(unittest.TestCase):
         self.assertIsNone(missing.value)
         self.assertFalse(missing.valid)
 
+    def test_stale_invalid_sensor_does_not_look_valid_to_legacy_controller(self):
+        facility = load_facility("small_rack")
+        controller = make_controller("A", facility, get_crop_model("basil"))
+        stale_frame = ObservationFrame(
+            decision_id="stale:step-0",
+            timestamp=NOW,
+            signals={
+                "water_temperature": SignalObservation(22.4, "Cel", False, 900.0, 0.2, "probe"),
+                "flow_ratio": SignalObservation(1.0, "fraction", True, 0.0, 0.0, "sim"),
+                "EC": SignalObservation(1.5, "mS/cm", True, 0.0, 0.0, "proxy"),
+                "turbidity": SignalObservation(0.5, "NTU", True, 0.0, 0.0, "proxy"),
+                "pH": SignalObservation(6.15, "1", True, 0.0, 0.0, "proxy"),
+            },
+        )
+        legacy_obs = legacy_observation_values(stale_frame)
+        climate = load_climate("summer_south")
+        scenario = build_climate_scenario(climate, days=1)
+        context = Context(0, _IssuedWeatherView(scenario, 0, 800.0), _IssuedGridView(scenario, 0))
+
+        control, info = controller.decide(legacy_obs, context)
+        self.assertEqual(control, facility.idle_control())
+        self.assertFalse(legacy_obs.valid_mask["water_temperature"])
+        self.assertEqual(legacy_obs["water_temperature"], 22.4)
+        self.assertEqual(info["mode"], "sensor_invalid")
+
     def test_decoder_rejects_coercion_of_invalid_boolean_and_number(self):
         payload = json.loads(to_json(_context().observation))
         payload["signals"]["flow"]["valid"] = "false"
@@ -223,6 +248,21 @@ class ControllerContractTests(unittest.TestCase):
         )
         self.assertNotIn("ghost", result.commands)
         self.assertNotIn("offline_fan", result.commands)
+
+    def test_hold_semantics_schema_version_and_nonfinite_values(self):
+        context = _context()
+        decision = ControllerDecision(
+            decision_id=context.decision_id,
+            issued_at=NOW,
+            valid_for_seconds=900,
+            commands={"peltier": DeviceCommand("peltier", "hold")},
+        )
+        validated = validate_decision(decision, context)
+        self.assertEqual(validated.commands["peltier"].mode, "hold")
+        with self.assertRaisesRegex(ContractValidationError, "schema_version"):
+            ObservationFrame("x", NOW, {"x": SignalObservation(1.0, "1", True, 0.0, 0.0, "test")}, "0.9")
+        with self.assertRaisesRegex(ContractValidationError, "finite"):
+            DeviceCommand("peltier", "set", float("nan"), "min")
 
     def test_battery_limits_are_clipped_and_simultaneous_power_is_invalid(self):
         context = _context()
@@ -315,6 +355,46 @@ class ControllerContractTests(unittest.TestCase):
                         self.assertEqual(transition.feedback.decision_id, context.decision_id)
                         self.assertEqual(transition.feedback.next_observation.timestamp,
                                          transition.feedback.interval_end)
+                        feedback_json = to_json(transition.feedback)
+                        self.assertNotIn("simulator_truth", feedback_json)
+                        self.assertNotIn("physical_state", feedback_json)
+
+    def test_future_weather_grid_view_is_issued_gated_across_midnight_and_expiry(self):
+        scenario = build_climate_scenario(
+            load_climate("summer_south", seed=4),
+            grid=load_grid("kr_stylized"),
+            days=2,
+            decision_interval_minutes=15,
+            forecast_lead_steps=4,
+            forecast_horizon_steps=32,
+        )
+        step = 92
+        weather_view = _IssuedWeatherView(scenario, step, 800.0, 15)
+        grid_view = _IssuedGridView(scenario, step, 15)
+
+        self.assertAlmostEqual(weather_view.outdoor_temp(24), scenario.weather_at(96).outdoor_temperature_c)
+        self.assertAlmostEqual(grid_view.ef(24), scenario.grid_at(96).carbon_kg_per_kwh)
+        self.assertEqual(weather_view.outdoor_temp(40), scenario.weather_at(step).outdoor_temperature_c)
+        self.assertEqual(grid_view.ef(40), scenario.grid_at(step).carbon_kg_per_kwh)
+
+    def test_contract_feedback_does_not_include_environment_truth(self):
+        context = _context()
+        feedback = TransitionFeedback(
+            decision_id=context.decision_id,
+            interval_start=NOW,
+            interval_end=FUTURE,
+            next_observation=ObservationFrame(
+                context.decision_id, FUTURE,
+                {"water_temperature": SignalObservation(22.5, "Cel", True, 0.0, 0.1, "probe")},
+            ),
+            commands={},
+            resources={"device_load_kwh": 0.01},
+            diagnostics={"water_balance_residual_l": 0.0},
+        )
+        for encoded in (to_json(context), to_json(feedback)):
+            self.assertNotIn("simulator_truth", encoded)
+            self.assertNotIn("ion_mass_g", encoded)
+            self.assertNotIn("physical_state", encoded)
 
     def test_controllers_fall_back_when_required_contract_signals_are_invalid(self):
         facility = load_facility("small_rack")
