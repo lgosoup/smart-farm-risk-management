@@ -23,6 +23,7 @@ from typing import Dict, List, Tuple
 
 import json
 import copy
+import math
 from pathlib import Path
 
 
@@ -338,14 +339,10 @@ def _apply_membership_overrides(cfg: Dict[str, object], overrides: Dict[str, obj
         new_shapes: List[MembershipShape] = []
         for s in shapes:
             pts = ov.get(s.label)
-            # 점 개수가 모양(tri=3, trap=4)과 다르거나 순서가 뒤집힌 override는 무시한다.
-            # (그대로 쓰면 evaluate()에서 ValueError로 추론 전체가 멈춘다)
-            if (
-                isinstance(pts, list)
-                and len(pts) == len(s.points)
-                and all(isinstance(x, (int, float)) for x in pts)
-                and all(float(a) <= float(b) for a, b in zip(pts, pts[1:]))
-            ):
+            # 점 개수가 모양(tri=3, trap=4)과 다르거나 순서가 뒤집혔거나, bool·NaN·무한대가 섞인
+            # override는 무시한다. (그대로 쓰면 evaluate()에서 ValueError로 추론 전체가 멈춘다)
+            # 판정은 _ignored_override_keys의 기록과 같은 _points_ok를 쓴다.
+            if _points_ok(pts, len(s.points)):
                 new_pts = tuple(float(x) for x in pts)
             else:
                 new_pts = s.points
@@ -373,7 +370,7 @@ def _apply_rule_weight_overrides(cfg: Dict[str, object], overrides: Dict[str, ob
     if not isinstance(cur, dict):
         return
     for k, v in rw.items():
-        if k in cur and isinstance(v, (int, float)):
+        if k in cur and _is_number(v):  # bool·NaN·무한대는 무시(_ignored_override_keys와 같은 판정)
             cur[k] = float(v)
 
 
@@ -408,11 +405,16 @@ def _membership_var(cfg: Dict[str, object], key: str):
     return None
 
 
+def _is_number(x) -> bool:
+    """적용과 기록이 함께 쓰는 수 판정: int·float만, bool·NaN·무한대는 거부."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
 def _points_ok(pts, expected_len: int) -> bool:
     return (
         isinstance(pts, list)
         and len(pts) == expected_len
-        and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in pts)
+        and all(_is_number(x) for x in pts)
         and all(float(a) <= float(b) for a, b in zip(pts, pts[1:]))
     )
 
@@ -449,8 +451,8 @@ def _ignored_override_keys(cfg: Dict[str, object], overrides: object) -> List[st
     for rid, w in (rw.items() if isinstance(rw, dict) else []):
         if rid not in cur:
             out.append(f"rule_weights.{rid}: 알 수 없는 규칙")
-        elif not isinstance(w, (int, float)) or isinstance(w, bool):
-            out.append(f"rule_weights.{rid}: 숫자가 아님")
+        elif not _is_number(w):
+            out.append(f"rule_weights.{rid}: 유한한 숫자가 아님")
     return out
 
 
@@ -518,10 +520,10 @@ def resolve_config(
         if "ec_mode" in crop:
             cfg["ec_mode_active"] = crop["ec_mode"]
         if "control_targets" in crop:
-            cfg["control_targets"] = crop["control_targets"]
+            cfg["control_targets"] = copy.deepcopy(crop["control_targets"])  # 입력 dict와 공유하지 않는다
         if "improvement_limits" in crop:
             imp_cfg = cfg.get("improvement") or {}
-            imp_cfg["membership_delta_cap"] = crop["improvement_limits"]
+            imp_cfg["membership_delta_cap"] = copy.deepcopy(crop["improvement_limits"])
             cfg["improvement"] = imp_cfg
         crop_name = crop.get("crop", "unknown")
         cfg["_crop_loaded"] = crop_name

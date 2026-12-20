@@ -164,9 +164,41 @@ def test_invalid_keys_are_ignored_and_recorded():
                    "memberships.pH.없는라벨: 알 수 없는 소속함수",
                    "memberships.pH.안정(최적): 점 개수·순서·형식 오류",
                    "rule_weights.R99: 알 수 없는 규칙",
-                   "rule_weights.R6: 숫자가 아님",
+                   "rule_weights.R6: 유한한 숫자가 아님",
                    "extra: 알 수 없는 항목"):
         assert needle in ignored, (needle, ignored)
+
+
+@pytest.mark.parametrize("bad", [False, True, float("nan"), float("inf"), float("-inf")])
+def test_bool_and_nonfinite_are_rejected_and_record_matches_applied(bad):
+    """기록한 '무시'와 실제 적용 결과가 같아야 한다(예: R6=false가 0.0으로 적용되면 안 됨)."""
+    default = fz.default_config()
+    trap = list(next(s.points for s in default["variables"]["pH"].shapes if s.label == "안정(최적)"))
+    # 순서 검사는 통과하는 자리에 둔다(이전 코드에서는 False→0.0, -inf 등이 그대로 적용됐다)
+    pts = trap[:3] + [bad] if bad == float("inf") else [bad] + trap[1:]
+    layer = {"crop": "crop_x",
+             "overrides": {"memberships": {"pH": {"안정(최적)": pts}},
+                           "rule_weights": {"R6": bad, "R7": 1.4}}}
+    for cfg in (fz.resolve_config(layer),
+                fz.resolve_config(None, {"overrides": layer["overrides"]}, allow_improvement=True)):
+        ignored = [l for l in cfg["_provenance"]["layers"] if l.get("applied") and "ignored" in l][0]["ignored"]
+        assert "rule_weights.R6: 유한한 숫자가 아님" in ignored
+        assert "memberships.pH.안정(최적): 점 개수·순서·형식 오류" in ignored
+        assert cfg["rule_weights"]["R6"] == default["rule_weights"]["R6"]   # 실제로도 적용 안 됨
+        assert cfg["rule_weights"]["R7"] == 1.4                               # 정상 값은 적용
+        assert _stable(cfg, "pH") == _stable(default, "pH")
+
+
+def test_reused_input_dicts_are_not_shared():
+    layer = fz.crop_layer_from_profile(_profile("crop_a", [18.0, 19.0, 22.0, 23.0], 1.3))
+    snapshot = copy.deepcopy(layer)
+    first = fz.resolve_config(layer)
+    first["control_targets"]["target_water_temp"] = 99.0
+    first["improvement"]["membership_delta_cap"]["water_temperature"] = 99.0
+    assert layer == snapshot                                  # 입력이 바뀌지 않는다
+    second = fz.resolve_config(layer)
+    assert second["control_targets"]["target_water_temp"] == 20.0
+    assert second["improvement"]["membership_delta_cap"]["water_temperature"] == 0.5
 
 
 def test_improvement_for_other_crop_is_not_applied(profiles):
