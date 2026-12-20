@@ -149,8 +149,8 @@ def _range_hint(var_key: str, var_cfg, ranges: Dict[str, Tuple[float, float]]) -
     unit = _var_unit(var_key)
     unit_text = f" ({unit})" if unit else ""
     if ideal:
-        return f"적정 범위{unit_text}: {_fmt_range(ideal)}"
-    return f"적정 범위{unit_text}: -"
+        return f"Target range{unit_text}: {_fmt_range(ideal)}"
+    return f"Target range{unit_text}: -"
 
 
 def _plot_memberships(var_cfg, current_value: float, var_key: str):
@@ -174,7 +174,7 @@ def _plot_memberships(var_cfg, current_value: float, var_key: str):
 
     ideal = _ideal_range(var_cfg)
     if ideal:
-        ax.axvspan(ideal[0], ideal[1], color="#ffd166", alpha=0.15, label="적정 구간")
+        ax.axvspan(ideal[0], ideal[1], color="#ffd166", alpha=0.15, label="Target range")
 
     mu_now: List[Tuple[str, float]] = []
     for shape in var_cfg.shapes:
@@ -203,7 +203,7 @@ def _plot_memberships(var_cfg, current_value: float, var_key: str):
             )
     ax.set_ylim(-0.05, 1.05)
     ax.set_xlabel(var_cfg.name)
-    ax.set_ylabel("소속도(0~1)")
+    ax.set_ylabel("Membership (0-1)")
     ax.legend(fontsize="small", ncol=3, loc="upper center", bbox_to_anchor=(0.5, -0.22), frameon=True)
     fig.subplots_adjust(bottom=0.28)
     st.pyplot(fig, clear_figure=True)
@@ -357,7 +357,7 @@ def _describe_ts_flag(flag: str, cfg: Dict[str, object]) -> Dict[str, str]:
 
     kind, var, suffix = _parse_ts_flag(flag)
     if kind is None:
-        return {"flag": flag, "variable": "-", "meaning": "알 수 없음", "detail": "-"}
+        return {"flag": flag, "variable": "-", "meaning": "Unknown", "detail": "-"}
 
     var_label = _var_label(var)
 
@@ -367,25 +367,25 @@ def _describe_ts_flag(flag: str, cfg: Dict[str, object]) -> Dict[str, str]:
         spec = (ts_cfg.get("trend", {}) or {}).get(var, {})
         th = spec.get("threshold")
         fast_th = spec.get("fast_threshold")
-        dir_text = "상승" if direction == "UP" else "하강"
-        fast_text = " (빠름)" if fast else ""
-        detail = f"변화량 ≥ {th}" if th is not None else "변화량 기준"
+        dir_text = "upward" if direction == "UP" else "downward"
+        fast_text = " (fast)" if fast else ""
+        detail = f"change ≥ {th}" if th is not None else "change threshold"
         if fast and fast_th is not None:
-            detail += f", 빠름 ≥ {fast_th}"
+            detail += f", fast ≥ {fast_th}"
         return {
             "flag": flag,
             "variable": var_label,
-            "meaning": f"추세 {dir_text}{fast_text}",
+            "meaning": f"Trend {dir_text}{fast_text}",
             "detail": _detail(detail),
         }
 
     if kind == "VOL":
         th = (ts_cfg.get("volatility", {}) or {}).get(var)
-        detail = f"표준편차 ≥ {th}" if th is not None else "표준편차 기준"
+        detail = f"standard deviation ≥ {th}" if th is not None else "standard deviation threshold"
         return {
             "flag": flag,
             "variable": var_label,
-            "meaning": "변동성 높음",
+            "meaning": "High variability",
             "detail": _detail(detail),
         }
 
@@ -395,12 +395,12 @@ def _describe_ts_flag(flag: str, cfg: Dict[str, object]) -> Dict[str, str]:
         th = spec.get("threshold")
         cnt = spec.get("count")
         op = spec.get("op")
-        lvl = "높음" if level == "HIGH" else "낮음"
-        detail = f"{cnt}회 연속 {op} {th}" if th is not None else "지속 기준"
+        lvl = "high" if level == "HIGH" else "low"
+        detail = f"{cnt} consecutive {op} {th}" if th is not None else "persistence threshold"
         return {
             "flag": flag,
             "variable": var_label,
-            "meaning": f"지속 {lvl}",
+            "meaning": f"Persistence {lvl}",
             "detail": _detail(detail),
         }
 
@@ -408,12 +408,12 @@ def _describe_ts_flag(flag: str, cfg: Dict[str, object]) -> Dict[str, str]:
         direction = suffix[0] if suffix else ""
         spec = (ts_cfg.get("spike", {}) or {}).get(var, {})
         th = spec.get("up" if direction == "UP" else "down")
-        dir_text = "급등" if direction == "UP" else "급락"
-        detail = f"직전 대비 Δ ≥ {th}" if th is not None else "급변 기준"
+        dir_text = "upward spike" if direction == "UP" else "downward spike"
+        detail = f"delta from previous ≥ {th}" if th is not None else "spike threshold"
         return {
             "flag": flag,
             "variable": var_label,
-            "meaning": f"스파이크 {dir_text}",
+            "meaning": dir_text,
             "detail": _detail(detail),
         }
 
@@ -422,15 +422,15 @@ def _describe_ts_flag(flag: str, cfg: Dict[str, object]) -> Dict[str, str]:
         th = spec.get("bad_threshold")
         cnt = spec.get("count")
         min_rec = spec.get("min_recover_delta")
-        detail = f"{cnt}회 연속 bad(≤/≥ {th}), 회복폭 < {min_rec}" if th is not None else "회복 실패 기준"
+        detail = f"{cnt} consecutive bad (≤/≥ {th}), recovery < {min_rec}" if th is not None else "recovery-failure threshold"
         return {
             "flag": flag,
             "variable": var_label,
-            "meaning": "회복 실패",
+            "meaning": "Recovery failure",
             "detail": _detail(detail),
         }
 
-    return {"flag": flag, "variable": var_label, "meaning": "시계열 플래그", "detail": _detail("-")}
+    return {"flag": flag, "variable": var_label, "meaning": "Time-series flag", "detail": _detail("-")}
 
 
 def _build_flag_rows(
@@ -447,13 +447,13 @@ def _build_flag_rows(
         if not on:
             continue
         th = delta_th.get(var)
-        detail = f"Δ ≥ {th}" if th is not None else "급변 기준"
+        detail = f"delta ≥ {th}" if th is not None else "change threshold"
         rows.append(
             {
                 "type": "Delta",
                 "flag": var,
                 "variable": _var_label(var),
-                "meaning": "전 단계 대비 급변",
+                "meaning": "Rapid change from previous step",
                 "detail": detail,
             }
         )
@@ -462,7 +462,7 @@ def _build_flag_rows(
         desc = _describe_ts_flag(flag, cfg)
         rows.append(
             {
-                "type": "시계열",
+                "type": "Time series",
                 "flag": desc["flag"],
                 "variable": desc["variable"],
                 "meaning": desc["meaning"],
@@ -476,13 +476,13 @@ def _build_flag_rows(
             continue
         ranges = (cfg.get("integrity_policy", {}) or {}).get("ranges", {}) or {}
         bounds = ranges.get(var)
-        detail = f"허용 {bounds[0]}~{bounds[1]}" if isinstance(bounds, (list, tuple)) else "허용 범위 초과"
+        detail = f"allowed {bounds[0]}~{bounds[1]}" if isinstance(bounds, (list, tuple)) else "outside allowed range"
         rows.append(
             {
-                "type": "무결성",
+                "type": "Integrity",
                 "flag": f"OUT_{var}",
                 "variable": _var_label(var),
-                "meaning": "허용 범위 초과",
+                "meaning": "Outside allowed range",
                 "detail": detail,
             }
         )
@@ -495,13 +495,13 @@ def _build_flag_rows(
         direction = info.get("direction")
         delta = info.get("delta")
         th = spike_th.get(var)
-        detail = f"Δ {delta:+.2f}, 기준 {th}" if th is not None else f"Δ {delta:+.2f}"
+        detail = f"delta {delta:+.2f}, threshold {th}" if th is not None else f"delta {delta:+.2f}"
         rows.append(
             {
-                "type": "무결성",
+                "type": "Integrity",
                 "flag": f"SPIKE_{var}",
                 "variable": _var_label(var),
-                "meaning": f"급변({direction})" if direction else "급변",
+                "meaning": f"Spike ({direction})" if direction else "Spike",
                 "detail": detail,
             }
         )
@@ -516,27 +516,27 @@ def _fired_rules_table(fired_rules: List[Dict[str, object]]) -> List[Dict[str, o
             {
                 "rule": _rule_name(str(r.get("rule_id"))),
                 "strength": round(float(r.get("firing_strength", 0.0)), 4),
-                "label": r.get("conclusion_label"),
-                "reason": r.get("human_readable_reason"),
+                "label": membership_label_english(str(r.get("conclusion_label", ""))),
+                "reason": f"{_rule_name(str(r.get('rule_id')))} fired",
             }
         )
     return rows
 
 
 def main() -> None:
-    st.set_page_config(page_title="Smart Farm Fuzzy Risk Demo", layout="wide")
+    st.set_page_config(page_title="Smart Farm Risk Dashboard", layout="wide")
     st.title("Smart Farm Risk Management System – Fuzzy Logic Demo")
-    st.caption("입력값을 즉시 수정하고, 퍼지로직의 중간 과정과 위험도 결과를 확인할 수 있습니다.")
+    st.caption("Adjust sensor inputs and inspect the fuzzy inference and risk result.")
 
     cfg = load_config()  # data/improvement_state.json 사용 (config.py 기본값)
     default_inputs = _load_default_inputs()
     ranges = _infer_ranges(cfg)
 
-    st.sidebar.header("입력값")
+    st.sidebar.header("Inputs")
     _ec_options = ["water", "hydro"]
     _active_ec = cfg.get("ec_mode_active", "water")
     _ec_default_idx = _ec_options.index(_active_ec) if _active_ec in _ec_options else 0
-    ec_mode = st.sidebar.selectbox("EC 모드", _ec_options, index=_ec_default_idx)
+    ec_mode = st.sidebar.selectbox("EC mode", _ec_options, index=_ec_default_idx)
 
     def _num_input(key: str, label: str, default: float, step: float, var_cfg) -> float:
         lo, hi = ranges.get(key, (-1000.0, 1000.0))
@@ -563,38 +563,38 @@ def main() -> None:
 
     inputs = {
         "water_temperature": _num_input(
-            "water_temperature", "수온 (°C)",
+            "water_temperature", "Water temperature (°C)",
             default_inputs.get("water_temperature", 18.0), 0.1,
             _get_var_cfg(cfg, "water_temperature", ec_mode),
         ),
         "pH": _num_input("pH", "pH", default_inputs.get("pH", 6.3), 0.01, _get_var_cfg(cfg, "pH", ec_mode)),
         "EC": _num_input("EC", "EC (mS/cm)", default_inputs.get("EC", 0.5), 0.01, _get_var_cfg(cfg, "EC", ec_mode)),
         "flow_ratio": _num_input(
-            "flow_ratio", "유량비",
+            "flow_ratio", "Flow ratio",
             default_inputs.get("flow_ratio", 1.0), 0.01,
             _get_var_cfg(cfg, "flow_ratio", ec_mode),
         ),
         "turbidity": _num_input(
-            "turbidity", "탁도 (NTU)",
+            "turbidity", "Turbidity (NTU)",
             default_inputs.get("turbidity", 1.0), 0.1,
             _get_var_cfg(cfg, "turbidity", ec_mode),
         ),
         "air_temperature": _num_input(
-            "air_temperature", "공기 온도 (°C)",
+            "air_temperature", "Air temperature (°C)",
             default_inputs.get("air_temperature", 25.0), 0.1,
             _get_var_cfg(cfg, "air_temperature", ec_mode),
         ),
         "humidity": _num_input(
-            "humidity", "습도 (%)",
+            "humidity", "Humidity (%)",
             default_inputs.get("humidity", 60.0), 0.5,
             _get_var_cfg(cfg, "humidity", ec_mode),
         ),
     }
 
-    st.sidebar.header("히스토리/시계열")
-    history_source = st.sidebar.selectbox("히스토리 소스", ["파일(history_inputs.jsonl)", "세션(임시)"], index=0)
-    auto_append = st.sidebar.checkbox("현재 입력을 세션 히스토리에 추가", value=True)
-    clear_session = st.sidebar.button("세션 히스토리 초기화")
+    st.sidebar.header("History / time series")
+    history_source = st.sidebar.selectbox("History source", ["File (history_inputs.jsonl)", "Session (temporary)"], index=0)
+    auto_append = st.sidebar.checkbox("Append current input to session history", value=True)
+    clear_session = st.sidebar.button("Clear session history")
 
     if "session_history" not in st.session_state:
         st.session_state.session_history = []
@@ -603,7 +603,7 @@ def main() -> None:
         st.session_state.session_history = []
 
     history_rows, history_ts = _read_history_inputs(HISTORY_INPUTS_PATH)
-    if history_source.startswith("세션"):
+    if history_source.startswith("Session"):
         # 평가에는 "이전" 샘플만 넣는다 (main.run_assessment와 동일: 현재 입력은 평가 후 append).
         # 현재 입력을 먼저 넣으면 previous_inputs == 현재값이 되어 Delta/스파이크가 항상 0.
         history_inputs = st.session_state.session_history[:]
@@ -626,38 +626,38 @@ def main() -> None:
         memberships, cfg, delta_flags=merged_flags
     )
 
-    if history_source.startswith("세션") and auto_append:
+    if history_source.startswith("Session") and auto_append:
         history_inputs = history_inputs + [dict(inputs)]
         st.session_state.session_history = history_inputs
 
     col1, col2 = st.columns(2)
     with col1:
-        st.subheader("현재 입력값")
+        st.subheader("Current inputs")
         rows = []
         for var in ["water_temperature", "pH", "EC", "flow_ratio", "turbidity", "air_temperature", "humidity"]:
             var_cfg = _get_var_cfg(cfg, var, ec_mode)
             rows.append(
                 {
-                    "항목": f"{_var_label(var)} ({var})",
-                    "현재값": processed.get(var),
-                    "단위": _var_unit(var),
-                    "적정 범위": _fmt_range(_ideal_range(var_cfg)),
+                    "Variable": f"{_var_label(var)} ({var})",
+                    "Current value": processed.get(var),
+                    "Unit": _var_unit(var),
+                    "Target range": _fmt_range(_ideal_range(var_cfg)),
                 }
             )
         st.dataframe(rows, use_container_width=True)
-        with st.expander("원본 입력 JSON"):
+        with st.expander("Raw input JSON"):
             st.json(processed)
 
     with col2:
-        st.subheader("위험도 결과")
+        st.subheader("Risk result")
         st.metric("Risk Score", f"{risk_score:.2f}")
         st.write(f"**Risk Label:** {_display_label(risk_label)}")
-        st.write("라벨별 점수 membership")
+        st.write("Risk-label membership")
         st.bar_chart(_display_map_dict(_score_membership_table(score_membership)))
-        st.write("라벨별 출력 피크(규칙 출력 최대값)")
+        st.write("Risk-label output peaks")
         st.bar_chart(_display_map_dict(_score_membership_table(label_peaks)))
 
-    st.subheader("퍼지 멤버십 결과")
+    st.subheader("Fuzzy membership results")
     _FUZZY_VARS = ["water_temperature", "pH", "EC", "flow_ratio", "turbidity", "air_temperature", "humidity"]
     _TAB_NAMES = ["Water Temperature", "pH", "EC", "Flow Ratio", "Turbidity", "Air Temperature", "Humidity"]
     tabs = st.tabs(_TAB_NAMES)
@@ -665,53 +665,53 @@ def main() -> None:
         with tab:
             var_cfg = _get_var_cfg(cfg, var, ec_mode)
             if not var_cfg:
-                st.info("멤버십 설정이 없습니다.")
+                st.info("No membership configuration.")
                 continue
             st.markdown(
-                f"**{_var_label(var)} ({var})** | 단위: {_var_unit(var) or '-'} | "
-                f"적정 {_fmt_range(_ideal_range(var_cfg))}"
+                f"**{_var_label(var)} ({var})** | Unit: {_var_unit(var) or '-'} | "
+                f"Target {_fmt_range(_ideal_range(var_cfg))}"
             )
-            st.caption("그래프 해석: x축=값, y축=소속도(0~1), 점선=현재 입력, 음영=적정 구간, 굵은 선=현재 입력에서 높은 멤버십")
+            st.caption("x-axis=value, y-axis=membership (0-1), dashed line=current input, shading=target range, bold lines=highest memberships")
             _plot_memberships(var_cfg, float(inputs[var]), var)
-            st.write("현재 값의 멤버십 분포")
+            st.write("Membership distribution at the current value")
             st.bar_chart(_display_map_dict(memberships.get(var, {})))
-            st.write("현재 값의 멤버십 정도(내림차순)")
+            st.write("Membership degrees, sorted")
             st.dataframe(_memberships_table(memberships.get(var, {})), use_container_width=True)
 
-    st.subheader("규칙 발화(Fired Rules)")
+    st.subheader("Fired rules")
     if fired_rules:
         st.dataframe(_fired_rules_table(fired_rules), use_container_width=True)
     else:
-        st.info("발화된 규칙이 없습니다.")
+        st.info("No rules fired.")
 
-    st.subheader("시계열/무결성 플래그")
+    st.subheader("Time-series and integrity flags")
     flag_rows = _build_flag_rows(cfg, delta_flags, ts_flags, integrity_flags)
     if flag_rows:
         st.dataframe(flag_rows, use_container_width=True)
     else:
-        st.info("현재 활성 플래그가 없습니다.")
+        st.info("No active flags.")
 
-    with st.expander("플래그 해설"):
+    with st.expander("Flag definitions"):
         st.markdown(
-            "- **Delta**: 전 단계 대비 급격 변화\n"
-            "- **시계열**: 최근 window 구간의 추세/변동성/지속/스파이크/회복 실패 감지\n"
-            "- **무결성**: 입력 허용 범위 초과 또는 급격한 스파이크"
+            "- **Delta**: rapid change from the previous step\n"
+            "- **Time series**: trend, variability, persistence, spike, or recovery failure in the recent window\n"
+            "- **Integrity**: input outside the allowed range or a sudden spike"
         )
 
-    st.subheader("히스토리 입력 샘플")
+    st.subheader("Historical input samples")
     if history_inputs:
-        show_n = st.slider("표시할 최근 샘플 수", min_value=3, max_value=30, value=10)
+        show_n = st.slider("Recent samples to display", min_value=3, max_value=30, value=10)
         st.dataframe(history_inputs[-show_n:], use_container_width=True)
     else:
-        st.info("히스토리 입력이 없습니다.")
+        st.info("No historical inputs.")
 
-    with st.expander("룰 베이스 보기"):
+    with st.expander("View rule base"):
         rules = build_rules(cfg)
         rows = [
             {
                 "rule_id": r.rule_id,
-                "conclusion": r.conclusion_label,
-                "reason": r.human_readable_reason,
+                "conclusion": membership_label_english(r.conclusion_label),
+                "reason": f"{_rule_name(r.rule_id)} rule",
             }
             for r in rules.values()
         ]
