@@ -41,6 +41,7 @@ from hydroponic_env.equipment_data import (
     do_saturation_mg_l,
 )
 from hydroponic_env.metrics import paired_seed_differences, summarize_samples
+from .energy_estimate import EnergyEstimator
 from .safety import DEFAULT_POLICY, Safety, SafetyPolicy, add_safety_options
 from hydroponic_env.scenarios import ScenarioEvent, WeatherGridScenario, build_climate_scenario
 
@@ -75,6 +76,10 @@ class _IssuedWeatherView:
     def outdoor_temp(self, hour: float) -> float:
         return self._at_hour(hour).outdoor_temperature_c
 
+    def point_at(self, hour: float):
+        """Issued weather point (now or forecast) for the energy estimate."""
+        return self._at_hour(hour)
+
     def sun(self, hour: int) -> float:
         if self.solar_peak_w_m2 <= 0:
             return 0.0
@@ -99,6 +104,10 @@ class _IssuedGridView:
         if target_step <= self.step or self.current is None:
             return self.current
         return self.forecasts.get(target_step, self.current)
+
+    def point_at(self, hour: float):
+        """Issued grid point (now or forecast) for the energy estimate."""
+        return self._at_hour(hour)
 
     def ef(self, hour: int) -> float:
         point = self._at_hour(hour)
@@ -487,6 +496,14 @@ def run_physical_episode(
         environment_config=config,
     )
     controller = make_controller(controller_label, adapter.facility, crop_model)
+    if hasattr(controller, "set_energy_estimator"):
+        # public specification only: the configured equipment and energy system,
+        # without the fault overrides the plant applies during the run
+        controller.set_energy_estimator(EnergyEstimator(
+            config.equipment, config.energy,
+            interval_seconds=config.decision_interval_minutes * 60,
+            substep_seconds=config.physics_substep_durations_seconds,
+        ))
     environment_adapter = HydroponicEnvironmentContractAdapter(adapter)
     controller_adapter = LegacyControllerAdapter(
         controller,

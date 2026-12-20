@@ -8,6 +8,7 @@ D 탄소 반영        FuzzyOptimizer(carbon)   C + hourly carbon intensity and 
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -25,6 +26,7 @@ from .criteria import (
     local_seconds_since_midnight,
     readings_from_observation,
 )
+from .energy_estimate import CandidateEnergy, EnergyEstimator
 from .model import LearnedDynamics
 
 LEARNED_CRITERIA = tuple(name for name, role in PREDICTION_ROLES.items() if role == "learned")
@@ -204,6 +206,8 @@ class OptimizerWeights:
     w_carbon: float = 0.7
     w_price: float = 0.3
     infeasible_penalty: float = 1000.0
+    # load the PV, battery and grid cannot serve (outage): the device would not run
+    unmet: float = 10.0
 
 
 class FuzzyOptimizer(Controller):
@@ -227,6 +231,7 @@ class FuzzyOptimizer(Controller):
         self.always = always
         self.carbon = carbon
         self.precool = carbon
+        self.energy_estimator: Optional[EnergyEstimator] = None
         self.horizon = max(1, int(horizon))
         self.w = weights or OptimizerWeights()
         self.model = LearnedDynamics(facility, learn=learn)
@@ -346,6 +351,53 @@ class FuzzyOptimizer(Controller):
         key = (len(dangers), len(outside), round(dev, 4), len(unaddressed))
         return key, {"dangers": sorted(dangers), "outside": sorted(outside), "unaddressed": unaddressed}
 
+    def set_energy_estimator(self, estimator: Optional[EnergyEstimator]) -> None:
+        """Cost candidates by estimated purchase and fuel instead of rated power."""
+        self.energy_estimator = estimator
+
+    def _estimate_energy(self, control: Control, obs: Mapping[str, float], ctx: Context) -> Optional[CandidateEnergy]:
+        """Purchase, fuel and carbon of this candidate over the next interval, from the
+        public specification, the observed SOC and temperatures and the issued data.
+        None when there is no estimator or no issued weather point (legacy runs)."""
+        est = self.energy_estimator
+        weather_at = getattr(ctx.climate, "point_at", None)
+        if est is None or weather_at is None:
+            return None
+        weather = weather_at(_at(ctx, 0))
+        grid_at = getattr(ctx.grid, "point_at", None)
+        grid_point = grid_at(_at(ctx, 0)) if grid_at else None
+        valid = getattr(obs, "valid_mask", None) or {}
+
+        def reading(key):
+            try:
+                value = float(obs[key])
+            except (KeyError, TypeError, ValueError):
+                return None
+            return value if valid.get(key, True) and math.isfinite(value) else None
+
+        air = reading("air_temperature")
+        return est.estimate(control, weather=weather, grid=grid_point, soc=reading("battery_soc"),
+                            air_c=weather.outdoor_temperature_c if air is None else air,
+                            water_c=float(obs["water_temperature"]))
+
+    def _settled_energy_term(self, e: CandidateEnergy, grid) -> float:
+        """Objective energy term from an estimated settlement.
+
+        B/C: purchased energy (grid electricity + fuel).
+        D: weighted carbon and price, each in kWh at the daily mean factor, so
+        the same purchase at an hour with the mean factor costs the same as
+        before. Carbon = electricity CO2 + fuel CO2, computed separately. With a
+        constant (annual) grid factor, moving the same purchase in time changes
+        nothing in the carbon part."""
+        if not self.carbon:
+            return e.purchased_kwh / self.w.energy_normalizer_kwh
+        ef_ref = float(grid.ef_mean)
+        price_ref = float(grid.price_mean)
+        carbon_part = e.co2_kg / ef_ref if ef_ref > 0 else e.purchased_kwh
+        # fuel has no price data: counted at the mean electricity price
+        price_part = (e.cost / price_ref if price_ref > 0 else e.grid_import_kwh) + e.fuel_kwh
+        return (self.w.w_carbon * carbon_part + self.w.w_price * price_part) / self.w.energy_normalizer_kwh
+
     def _energy_term(self, kwh: float, hour: int, grid: GridProfile) -> float:
         if self.carbon:
             kwh = kwh * grid.weighted_cost_factor(hour, self.w.w_carbon, self.w.w_price)
@@ -402,6 +454,26 @@ class FuzzyOptimizer(Controller):
             tot += abs(control.get(d.id, 0.0) - self.prev.get(d.id, d.min_level)) / span
         return tot / max(len(self.facility.devices), 1)
 
+    _last_obs: Optional[Mapping[str, float]] = None
+    _last_ctx: Optional[Context] = None
+
+    def _device_kw(self, d) -> float:
+        """Electric kW of a device at full output: estimated (COP at the observed and
+        issued temperatures) when an estimator is set, otherwise the rated power."""
+        est, obs, ctx = self.energy_estimator, self._last_obs, self._last_ctx
+        weather_at = getattr(getattr(ctx, "climate", None), "point_at", None)
+        if est is None or obs is None or weather_at is None or d.id not in est.equipment:
+            return d.power_w / 1000.0
+        item = est.equipment[d.id]
+        try:
+            air = float(obs["air_temperature"])
+        except (KeyError, TypeError, ValueError):
+            air = float(obs["water_temperature"])
+        power = est.device_power({d.id: item.max_level}, air_c=air,
+                                 water_c=float(obs["water_temperature"]),
+                                 outdoor_c=weather_at(_at(ctx, 0)).outdoor_temperature_c)
+        return power[d.id]["electric_w"] / 1000.0
+
     def _kwh_per_degree(self) -> Optional[float]:
         """Cheapest learned cooling cost (kWh per 1 degC removed) among direct coolers."""
         best = None
@@ -411,7 +483,7 @@ class FuzzyOptimizer(Controller):
             eff = self.model.device_effect("water_temperature", d.id)
             if eff is None or eff >= -1e-5 or any(e.model == "exchange" for e in d.effects):
                 continue
-            kwh = (d.power_w / 60000.0) / (-eff)
+            kwh = (self._device_kw(d) / 60.0) / (-eff)
             best = kwh if best is None else min(best, kwh)
         return best
 
@@ -479,6 +551,7 @@ class FuzzyOptimizer(Controller):
             self.prev = idle
             return idle, {"mode": "no_candidate", "risk_now": ev_now.risk_score, "candidates": report,
                           "reason": report.get("reason", "후보 없음")}
+        self._last_obs, self._last_ctx = obs, ctx
         plan = self._precool_plan(obs, ctx) if self.precool else None
         x_idle = self.model.predict(obs, idle, clim.outdoor_temp(t), clim.sun(t))["water_temperature"] if plan else None
         scored = []
@@ -502,6 +575,10 @@ class FuzzyOptimizer(Controller):
             risk = sum(w * r for w, r in zip(weights, risks)) / sum(weights)
             comfort = self._discomfort(ev1)
             kwh = self.facility.energy_wh(c) / 1000.0
+            settled = self._estimate_energy(c, obs, ctx)
+            energy_term = (self._energy_term(kwh, t, grid) if settled is None
+                           else self._settled_energy_term(settled, grid))
+            unmet_term = 0.0 if settled is None else settled.unmet_kwh / self.w.energy_normalizer_kwh
             res = self.facility.resources(c)
             nutrient = res.get("nutrient_ml", 0.0)
             water = res.get("water_l", 0.0)
@@ -511,7 +588,8 @@ class FuzzyOptimizer(Controller):
                 stored = max(0.0, min(x_idle, hi) - max(float(x1["water_temperature"]), floor))
             J = (
                 self.w.risk * risk
-                + self.w.energy * self._energy_term(kwh, t, grid)
+                + self.w.energy * energy_term
+                + self.w.unmet * unmet_term
                 + self.w.resource * (nutrient / self.w.resource_normalizer_ml + water / self.w.water_normalizer_l)
                 + self.w.change * self._change(c)
                 + self.w.over_control * self._over_control(c, x1)
@@ -520,7 +598,7 @@ class FuzzyOptimizer(Controller):
                 - (plan[0] * stored if plan else 0.0)
             )
             safety_key, safety_detail = self._safety_key(rollout, c, readings, observed, daylight)
-            scored.append((round(violation, 3), J, c, x1, ev1, safety_key, safety_detail))
+            scored.append((round(violation, 3), J, c, x1, ev1, safety_key, safety_detail, settled))
         # 0) the shared safety criteria come first: a safe candidate wins however
         #    much it costs; if none is safe, the least violating one is taken
         pool = scored
@@ -531,7 +609,9 @@ class FuzzyOptimizer(Controller):
         # 2) then minimise energy/carbon, risk and wear among those candidates
         v_min = min(row[0] for row in pool)
         feasible = [row for row in pool if row[0] <= v_min + self.w.range_tolerance + 1e-9]
-        _, J, u, x1, ev1, safety_key, safety_detail = min(feasible, key=lambda row: row[1])
+        # equal objectives: the order the candidates were listed in must not decide
+        _, J, u, x1, ev1, safety_key, safety_detail, settled = min(
+            feasible, key=lambda row: (round(row[1], 9), _control_key(row[2])))
         reason = None
         if safety_key[0] > 0:
             reason = "모든 후보가 위험선을 넘는다고 예측됨: 위반이 가장 작은 후보 선택 (" + ", ".join(safety_detail["dangers"]) + ")"
@@ -555,7 +635,35 @@ class FuzzyOptimizer(Controller):
             "candidates": report,
             "precool": bool(plan),
             "safety": safety_info,
+            "energy": _energy_info(settled, self.facility.energy_wh(u) / 1000.0),
         }
+
+
+def _control_key(control: Mapping[str, float]) -> Tuple[Tuple[str, float], ...]:
+    return tuple(sorted((str(k), float(v)) for k, v in control.items()))
+
+
+def _energy_info(e: Optional[CandidateEnergy], rated_kwh: float) -> Dict[str, object]:
+    if e is None:
+        return {"source": "rated power (no estimator or issued weather point)", "rated_kwh": rated_kwh}
+    return {
+        "source": "estimate: public specification, observed SOC, issued weather and grid",
+        "rated_kwh": rated_kwh,
+        "device_electric_kwh": e.device_electric_kwh,
+        "grid_import_kwh": e.grid_import_kwh,
+        "pv_kwh": e.pv_kwh,
+        "battery_charge_kwh": e.battery_charge_kwh,
+        "battery_discharge_kwh": e.battery_discharge_kwh,
+        "unmet_kwh": e.unmet_kwh,
+        "fuel_kwh": e.fuel_kwh,
+        "electricity_co2_kg": e.electricity_co2_kg,
+        "fuel_co2_kg": e.fuel_co2_kg,
+        "co2_kg": e.co2_kg,
+        "cost": e.cost,
+        "soc_before": e.soc_before,
+        "soc_after_estimate": e.soc_after,
+        "soc_source": e.soc_source,
+    }
 
 
 # ----------------------------------------------------------------------------
