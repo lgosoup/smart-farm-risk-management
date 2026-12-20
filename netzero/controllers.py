@@ -484,7 +484,7 @@ class FuzzyOptimizer(Controller):
         air = reading("air_temperature")
         return est.estimate(control, weather=weather, grid=grid_point, soc=reading("battery_soc"),
                             air_c=weather.outdoor_temperature_c if air is None else air,
-                            water_c=float(obs["water_temperature"]))
+                            water_c=float(obs["water_temperature"]), unavailable=self.unavailable)
 
     def _settled_energy_term(self, e: CandidateEnergy, grid) -> float:
         """Objective energy term from an estimated settlement.

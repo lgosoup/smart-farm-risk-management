@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Dict, Mapping, Optional, Sequence
+from typing import Dict, Iterable, Mapping, Optional, Sequence
 
 from hydroponic_env.config import EnergyConfig, EquipmentConfig, GridPoint, WeatherPoint
 from hydroponic_env.energy import dispatch_power
@@ -108,17 +108,24 @@ class EnergyEstimator:
                                  "fuel_co2_kg_per_kwh": item.fuel_co2_kg_per_kwh_fuel}
         return out
 
-    def command_fractions(self, control: Mapping[str, float]) -> Dict[str, float]:
-        """A device not in the control stays at its minimum level, as in the plant."""
-        return {equipment_id: self._fraction(item, control.get(equipment_id, item.min_level))
+    def command_fractions(self, control: Mapping[str, float],
+                          unavailable: Iterable[str] = ()) -> Dict[str, float]:
+        """A device not in the control stays at its minimum level, as in the plant.
+        A failed or removed device (reported unavailable) runs at 0, even an
+        always-on one whose minimum level is above 0."""
+        off = set(unavailable)
+        return {equipment_id: 0.0 if equipment_id in off
+                else self._fraction(item, control.get(equipment_id, item.min_level))
                 for equipment_id, item in self.equipment.items()}
 
     def device_power(
         self, control: Mapping[str, float], *, air_c: float, water_c: float, outdoor_c: float,
+        unavailable: Iterable[str] = (),
     ) -> Dict[str, Dict[str, float]]:
         """Per device: electric W, fuel W and fuel CO2 factor at the commanded output
         (mirrors HydroponicEnvironment._equipment_load_w)."""
-        return self._power_at(self.command_fractions(control), air_c=air_c, water_c=water_c, outdoor_c=outdoor_c)
+        return self._power_at(self.command_fractions(control, unavailable),
+                              air_c=air_c, water_c=water_c, outdoor_c=outdoor_c)
 
     def estimate(
         self,
@@ -129,6 +136,7 @@ class EnergyEstimator:
         soc: Optional[float],
         air_c: float,
         water_c: float,
+        unavailable: Iterable[str] = (),
     ) -> CandidateEnergy:
         """Settle one candidate as HydroponicEnvironment.step does, substep by substep:
         dispatch the commanded load; if the supply cannot serve it, the auxiliary load
@@ -145,7 +153,7 @@ class EnergyEstimator:
             soc_source = "observed"
         soc_before = soc_now
         outdoor = weather.outdoor_temperature_c
-        command = self.command_fractions(control)
+        command = self.command_fractions(control, unavailable)
         requested = self._power_at(command, air_c=air_c, water_c=water_c, outdoor_c=outdoor)
         requested_load_w = sum(p["electric_w"] for p in requested.values())
         totals = dict.fromkeys(("pv", "import", "export", "charge", "discharge", "unmet", "curtail",

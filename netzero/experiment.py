@@ -89,9 +89,13 @@ class _IssuedWeatherView:
 class _IssuedGridView:
     """Controller-facing tariff/carbon data restricted to forecasts issued now."""
 
-    def __init__(self, scenario: WeatherGridScenario, step: int, decision_interval_minutes: int = 15):
+    def __init__(self, scenario: WeatherGridScenario, step: int, decision_interval_minutes: int = 15,
+                 current: Optional[GridPoint] = None):
+        """`current` is the grid as observed now (an outage or supply limit that is
+        already happening). Outages that start later are not in the issued
+        forecasts and stay hidden."""
         self.step = step
-        self.current = scenario.grid_at(step)
+        self.current = current if current is not None else scenario.grid_at(step)
         self.steps_per_hour = 60 // decision_interval_minutes
         self.forecasts = {
             row.valid_at_step: row.grid
@@ -517,7 +521,7 @@ def run_physical_episode(
         context_factory=lambda decision_context: Context(
             t=current_step // steps_per_hour,
             climate=_IssuedWeatherView(scenario, current_step, solar_peak_w_m2, step_minutes),
-            grid=_IssuedGridView(scenario, current_step, step_minutes),
+            grid=_IssuedGridView(scenario, current_step, step_minutes, current=current_grid),
             time_h=current_step / steps_per_hour,
             step_h=step_minutes / 60.0,
             timestamp=decision_context.timestamp,
@@ -557,6 +561,8 @@ def run_physical_episode(
     max_power_residual_w = 0.0
     max_water_residual_l = 0.0
     applied: set[int] = set()
+    removed: List[str] = []
+    current_grid: Optional[GridPoint] = None
     learning_summary: Dict[str, object] = {"updated": 0, "skipped": {}}
 
     for step in range(total_steps):
@@ -567,7 +573,13 @@ def run_physical_episode(
                     adapter.environment.degrade_device(event.target, event.value)
                 elif event.kind == "remove_device":
                     adapter.environment.remove_device(event.target)
-                    controller.set_facility(adapter.facility.without(event.target))
+                    # removals accumulate: rebuild from the adapted facility without every removed device
+                    if event.target not in removed:
+                        removed.append(event.target)
+                    reduced = adapter.facility
+                    for device_id in removed:
+                        reduced = reduced.without(device_id)
+                    controller.set_facility(reduced)
                 elif event.kind.startswith("sensor_"):
                     adapter.environment.set_sensor_fault(event.target, event.kind.removeprefix("sensor_"), event.value)
                 applied.add(event_index)
@@ -582,10 +594,10 @@ def run_physical_episode(
         base_grid = scenario.grid_at(step)
         if base_grid is None:
             base_grid = GridPoint(scenario.weather_at(step).timestamp or f"step-{step}", 0.0, 0.0)
-        if any(event.kind == "grid_outage" for event in active_events):
-            step_grid = replace(base_grid, availability_fraction=0.0)
-        else:
-            step_grid = base_grid
+        # grid_outage value = grid availability during the event (0 = outage, 0.5 = half supply)
+        supply = [min(1.0, max(0.0, event.value)) for event in active_events if event.kind == "grid_outage"]
+        step_grid = replace(base_grid, availability_fraction=min(supply)) if supply else base_grid
+        current_grid = step_grid   # observable now: the controller sees the same current supply
         water_limits = [event.value for event in active_events if event.kind == "water_restriction"]
         water_limit = min(water_limits) if water_limits else None
 
@@ -938,7 +950,9 @@ def _parse_scenario_event(raw: str) -> ScenarioEvent:
     parts = body.split(":")
     kind = parts[0]
     if kind == "grid_outage":
-        return ScenarioEvent(step, kind, duration_steps=duration)
+        # grid_outage@step[:duration] = no supply; grid_outage:<availability 0..1>@... = partial supply
+        availability = float(parts[1]) if len(parts) > 1 else 0.0
+        return ScenarioEvent(step, kind, value=availability, duration_steps=duration)
     if kind == "water_restriction":
         return ScenarioEvent(step, kind, value=float(parts[1]), duration_steps=duration)
     if kind == "degrade":
@@ -965,7 +979,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--event", action="append", default=[], help="degrade:<device>:<factor>@<day> | remove:<device>@<day>")
     ap.add_argument("--environment", choices=("legacy", "physical", "compare"), default="legacy")
     ap.add_argument("--scenario-event", action="append", default=[],
-                    help="physical timeline: grid_outage@step[:duration], water_restriction:<L/h>@step[:duration], degrade:<device>:<factor>@step, remove:<device>@step, sensor_<fault>:<id>[:value]@step[:duration]")
+                    help="physical timeline: grid_outage[:<availability>]@step[:duration], water_restriction:<L/h>@step[:duration], degrade:<device>:<factor>@step, remove:<device>@step, sensor_<fault>:<id>[:value]@step[:duration]")
     ap.add_argument("--physics-step-minutes", type=int, default=5, help="physical simulator substep; supports 1, 2, or 5")
     ap.add_argument("--solar-peak-w-m2", type=float, default=800.0)
     # physical simulator: item 2/6 research options (협업/계약.md 1.5)

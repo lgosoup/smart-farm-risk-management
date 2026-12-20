@@ -516,7 +516,8 @@ class HydroponicEnvironmentContractAdapter:
             outcomes[device_id] = CommandOutcome(
                 requested=decision.commands.get(device_id),
                 feasible=validation.commands.get(device_id),
-                actual_output=float(actual.get(device_id, 0.0)),
+                # a missing actual output stays missing (no learning), never a real 0
+                actual_output=float(actual[device_id]) if actual.get(device_id) is not None else None,
                 actual_unit="fraction",
                 reasons=tuple(issue.message for issue in validation.issues if issue.device_id == device_id)
                 + ((protection["reason"],) if protection["reason"] and device_id in protection["devices"] else ()),
