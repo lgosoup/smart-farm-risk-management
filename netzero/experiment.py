@@ -879,6 +879,7 @@ def run_physical_episode(
             "state_support": support,
             "parameter_quality": "adapter defaults and legacy priors are assumed unless explicitly configured",
             "growth_proxy": growth_proxy_interpretation(crop_config, crop_model),
+            "balance_basis": config.balance_basis(),
             "config": config_to_dict(config),
             "weather_timeline": [vars(point) for point in scenario.weather],
             "forecast_records": [

@@ -50,6 +50,20 @@ def transpiration_demand_l_per_hour(state: PhysicalState, config: EnvironmentCon
 GROWTH_STRESS_STATES = ("water_temperature", "RH", "VPD", "DO", "EC", "pH")
 
 
+def _oxygen_step(do: float, do_sat: float, kla_per_hour: float, demand: float, dt_hours: float) -> float:
+    """dC/dt = kLa (Cs - C) - D, exact over the substep (step 17).
+
+    Explicit Euler overshoots once kLa dt > 1 (a strong aerator on a low tank) and
+    diverges once kLa dt > 2; the exact step cannot. When the demand empties the
+    water first (C would go below 0) the concentration stops at 0."""
+    if kla_per_hour > 1e-12:
+        equilibrium = do_sat - demand / kla_per_hour
+        value = equilibrium + (do - equilibrium) * math.exp(-kla_per_hour * dt_hours)
+    else:
+        value = do - demand * dt_hours
+    return max(0.0, value)
+
+
 def advance_rootzone_crop(
     state: PhysicalState,
     config: EnvironmentConfig,
@@ -117,17 +131,22 @@ def advance_rootzone_crop(
         state.canopy_temperature_c += canopy_source_w * dt_seconds / config.canopy_heat_capacity_j_k
 
     do_sat = do_saturation_mg_l(state.water_temperature_c)
-    kla_per_hour = DO_THETA ** (state.water_temperature_c - 20.0) * sum(
-        config.reservoir.oxygen_transfer_per_hour_by_equipment.get(equipment_id, 0.0)
-        * equipment_outputs[equipment_id]
-        for equipment_id in equipment
-    )
-    oxygen_demand = config.reservoir.oxygen_demand_mg_l_per_hour_per_kg_m2 * state.biomass_kg_m2
-    state.dissolved_oxygen_mg_l = max(
-        0.0,
-        state.dissolved_oxygen_mg_l
-        + (kla_per_hour * (do_sat - state.dissolved_oxygen_mg_l) - oxygen_demand) * dt_hours,
-    )
+    reservoir = config.reservoir
+    # kLa and the root demand are per litre at the full tank (capacity_l): the same air
+    # flow and the same roots act on less water when the tank is lower, so both scale
+    # with capacity / volume (aerator_kla_per_hour is ~ air flow / volume). The floor is
+    # the one used for the heat capacity; an empty tank keeps its last DO (no solution).
+    volume = state.reservoir_volume_l
+    if volume > 1e-12:
+        scale = reservoir.capacity_l / max(volume, reservoir.capacity_l * reservoir.min_thermal_volume_fraction)
+        kla_per_hour = scale * DO_THETA ** (state.water_temperature_c - 20.0) * sum(
+            reservoir.oxygen_transfer_per_hour_by_equipment.get(equipment_id, 0.0)
+            * equipment_outputs[equipment_id]
+            for equipment_id in equipment
+        )
+        oxygen_demand = scale * reservoir.oxygen_demand_mg_l_per_hour_per_kg_m2 * state.biomass_kg_m2
+        state.dissolved_oxygen_mg_l = _oxygen_step(
+            state.dissolved_oxygen_mg_l, do_sat, kla_per_hour, oxygen_demand, dt_hours)
 
     # EC is derived only when ion-specific conductivity coefficients are configured.
     ec_factors = config.reservoir.ion_ec_factor_mS_cm_per_g_l

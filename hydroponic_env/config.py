@@ -113,10 +113,16 @@ class WaterSourceConfig:
     available_l_per_hour: Optional[float] = None
     ion_concentration_g_per_l: Mapping[str, float] = field(default_factory=dict)
     parameters: Mapping[str, ParameterValue] = field(default_factory=dict)
+    # temperature of the refill water (degC). None: not known, the refill is taken at
+    # the tank temperature (no mixing heat). Only a measured value should be given.
+    temperature_c: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.available_l_per_hour is not None and self.available_l_per_hour < 0:
             raise ValueError("water_source.available_l_per_hour must be non-negative")
+        if self.temperature_c is not None and not (math.isfinite(self.temperature_c)
+                                                   and -5.0 < self.temperature_c < 100.0):
+            raise ValueError("water_source.temperature_c must be a finite liquid-water temperature")
         if any(value < 0 for value in self.ion_concentration_g_per_l.values()):
             raise ValueError("water_source ion concentrations must be non-negative")
 
@@ -505,6 +511,62 @@ class EnvironmentConfig:
         nominal_s = self.physics_step_minutes * 60
         full_steps, remainder_s = divmod(interval_s, nominal_s)
         return (nominal_s,) * full_steps + ((remainder_s,) if remainder_s else ())
+
+    def balance_basis(self) -> Dict[str, object]:
+        """What the heat, water and oxygen balances rest on, and where they stop (step 17).
+
+        A record, not a calibration: no coefficient is added or tuned here."""
+        def quality(name: str) -> str:
+            value = self.parameters.get(name)
+            return value.quality if value is not None else "default (not configured)"
+
+        both_paths = sorted(
+            item.equipment_id for item in self.equipment
+            if item.effects_per_hour_at_full_output.get("air_exchange_per_hour", 0.0) > 0
+            and item.effects_per_hour_at_full_output.get("water_exchange_per_hour", 0.0) > 0)
+        reservoir = self.reservoir
+        return {
+            "air_water_heat": {
+                "treatment": "one exchange term, solved for air and water together: the water's gain is the air's loss",
+                "water_air_ua_w_k": self.water_air_ua_w_k, "quality": quality("water_air_ua_w_k"),
+            },
+            "refill_temperature": (
+                {"value_c": self.water_source.temperature_c,
+                 "treatment": "energy-weighted mixing with the tank (heat_balance.refill_mixing_j)"}
+                if self.water_source.temperature_c is not None else
+                {"value_c": None, "treatment": "unknown: refill taken at the tank temperature, no mixing heat"}),
+            "stock_solution_temperature": "taken at the tank temperature (no basis for another)",
+            "water_heat_capacity": (
+                {"treatment": "explicit value, fixed (does not follow the tank level)",
+                 "value_j_k": self.thermal_capacity_water_j_k}
+                if self.thermal_capacity_water_j_k is not None else
+                {"treatment": "current volume x 4186 J/(L K), floor min_thermal_volume_fraction x capacity",
+                 "floor_l": reservoir.capacity_l * reservoir.min_thermal_volume_fraction}),
+            "level_independent": ["water_air_ua_w_k", "water_solar_gain_w"],
+            "oxygen": {
+                "kla_per_hour_at_full_tank": dict(reservoir.oxygen_transfer_per_hour_by_equipment),
+                "kla_basis": "aerator_kla_per_hour: 0.92 /h for a 4 W pump in 100 L at SOTE 1 % (research E, "
+                             "range 0.33-2.95), scaled by power / volume; assumed",
+                "demand_mg_l_h_per_kg_m2": reservoir.oxygen_demand_mg_l_per_hour_per_kg_m2,
+                "demand_quality": "assumed",
+                "level_dependence": "kLa and demand x capacity / volume (same air flow and roots, less water); "
+                                    "empty tank keeps the last DO",
+                "integration": "exact exponential per substep",
+            },
+            "fan_paths": {
+                "air_exchange": "ventilation conductance in the air heat balance and the same rate in the vapour balance",
+                "devices_with_direct_water_exchange": both_paths,
+                "note": ("these devices also exchange water heat with outside directly (legacy prior), "
+                         "on top of the path through the air: possible double effect, kept as configured"
+                         if both_paths else "none"),
+            },
+            "latent_heat": {
+                "transpiration": "latent heat taken from the canopy balance; the vapour enters the air humidity",
+                "not_in_air_temperature": ["canopy sensible heat to air", "condensation latent heat",
+                                           "vapour latent heat on entering or leaving"],
+                "tank_evaporation": "removes water only; its latent heat is not taken from the water",
+            },
+        }
 
     def state_support(self) -> Dict[str, str]:
         """How each reported state is produced in this configuration.

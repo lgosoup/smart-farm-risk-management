@@ -28,6 +28,40 @@ def _local_seconds_since_midnight(timestamp: str) -> Optional[float]:
         return None
     return t.hour * 3600.0 + t.minute * 60.0 + t.second + t.microsecond / 1e6
 
+def _two_node_step(capacity, conductance, source, start, dt_seconds):
+    """Exact step of C dT/dt = g - L T for two nodes, inputs held over the substep.
+
+    capacity (C_a, C_w) > 0; conductance L symmetric, positive semi-definite;
+    source g. Returns (T at the end, integral of T over the substep). The system is
+    made symmetric with y = C^1/2 T, so its rates are real and >= 0; a zero rate (a
+    closed node, nothing to exchange with) is the plain integral, so no division
+    by zero. Same result for one long step or many short ones."""
+    import numpy as np
+
+    c = np.asarray(capacity, dtype=float)
+    root = np.sqrt(c)
+    matrix = np.asarray(conductance, dtype=float) / np.outer(root, root)
+    rates, vectors = np.linalg.eigh((matrix + matrix.T) / 2.0)
+    rates = np.clip(rates, 0.0, None)
+    z0 = vectors.T @ (root * np.asarray(start, dtype=float))
+    h = vectors.T @ (np.asarray(source, dtype=float) / root)
+    t = float(dt_seconds)
+    x = rates * t
+    small = x < 1e-6
+    safe = np.where(small, 1.0, rates)
+    # phi1 = (1 - e^-mt)/m, phi2 = integral of phi1 = (t - phi1)/m
+    phi1 = np.where(small, t * (1.0 - x / 2.0), -np.expm1(-x) / safe)
+    phi2 = np.where(small, t * t * (0.5 - x / 6.0), (t - phi1) / safe)
+    end = vectors @ (np.exp(-x) * z0 + phi1 * h) / root
+    integral = vectors @ (phi1 * z0 + phi2 * h) / root
+    return (float(end[0]), float(end[1])), (float(integral[0]), float(integral[1]))
+
+
+# heat balance terms reported per decision interval (J); see step 17
+HEAT_BALANCE_KEYS = ("air_to_water_j", "air_outdoor_j", "air_source_j", "water_outdoor_j", "water_source_j",
+                     "air_storage_j", "water_storage_j", "refill_mixing_j")
+
+
 class HydroponicEnvironment:
     """Physical state simulator; it contains no controller or reward logic."""
 
@@ -211,6 +245,7 @@ class HydroponicEnvironment:
             self._command_fraction[equipment_id] = target
 
         interval_seconds = float(self.config.decision_interval_minutes * 60)
+        self._heat_balance = {key: 0.0 for key in HEAT_BALANCE_KEYS}
         substep_durations = self.config.physics_substep_durations_seconds
         substeps = len(substep_durations)
         average_outputs = {equipment_id: 0.0 for equipment_id in equipment}
@@ -383,6 +418,15 @@ class HydroponicEnvironment:
                 water_in_l = min(water_in_l, max_source_l * hours)
             source_in_l = 0.0
             net_water_addition = water_in_l + source_in_l
+            supply_temperature = self.config.water_source.temperature_c
+            if supply_temperature is not None and water_in_l > 0:
+                # refill water mixes with the tank: energy-weighted mean temperature
+                # (stock solution is taken at the tank temperature: no basis for another)
+                c_tank = self.config.water_heat_capacity_j_k(old_volume)
+                c_in = self.config.WATER_HEAT_CAPACITY_J_LK * water_in_l
+                mixing_j = c_in * (supply_temperature - state.water_temperature_c)
+                state.water_temperature_c += mixing_j / (c_tank + c_in)
+                self._heat_balance["refill_mixing_j"] += mixing_j
 
             ion_additions: Dict[str, float] = {}
             source_ions = dict(self.config.reservoir.source_ions_g_per_l)
@@ -494,6 +538,17 @@ class HydroponicEnvironment:
                     "discharge": totals["battery_discharge_kwh"] * 3600.0 / interval_seconds * 1000.0,
                 },
                 "actual_average_output": average_outputs,
+            },
+            # heat flows over the interval (J). residuals: storage change minus the sum of
+            # flows; refill mixing is reported separately (it changes the stored mass)
+            "heat_balance": {
+                **self._heat_balance,
+                "air_residual_j": self._heat_balance["air_storage_j"] - (
+                    self._heat_balance["air_outdoor_j"] + self._heat_balance["air_source_j"]
+                    - self._heat_balance["air_to_water_j"]),
+                "water_residual_j": self._heat_balance["water_storage_j"] - (
+                    self._heat_balance["water_outdoor_j"] + self._heat_balance["water_source_j"]
+                    + self._heat_balance["air_to_water_j"]),
             },
             "resources": {
                 **resource_deltas,
@@ -749,6 +804,7 @@ class HydroponicEnvironment:
         dt_hours = dt_seconds / 3600.0
         c_air = self.config.thermal_capacity_air_j_k
         c_water = self.config.water_heat_capacity_j_k(state.reservoir_volume_l)
+        self._heat_start = (state.air_temperature_c, state.water_temperature_c)
 
         air_exchange_per_hour = sum(
             item.effects_per_hour_at_full_output.get("air_exchange_per_hour", 0.0) * outputs[equipment_id]
@@ -771,33 +827,39 @@ class HydroponicEnvironment:
                     air_source_w += waste
                 else:
                     water_device_w += waste
-        if air_ua > 0:
-            air_equilibrium = weather.outdoor_temperature_c + air_source_w / air_ua
-            state.air_temperature_c = air_equilibrium + (
-                state.air_temperature_c - air_equilibrium
-            ) * math.exp(-air_ua * dt_seconds / c_air)
-        else:
-            state.air_temperature_c += air_source_w * dt_seconds / c_air
-
-        water_ua = self.config.water_air_ua_w_k
+        # water side: device heat, water-only exchange with outside (legacy "exchange"
+        # effect), solar gain
         water_source_w = self.config.water_solar_gain_w + water_device_w
+        water_outdoor_ua = 0.0
         for equipment_id, item in equipment.items():
             output = outputs[equipment_id]
             effects = item.effects_per_hour_at_full_output
             water_source_w += effects.get("water_heat_delta_c_per_hour", 0.0) * output * c_water / 3600.0
-            exchange_per_hour = effects.get("water_exchange_per_hour", 0.0)
-            exchange_ua = exchange_per_hour * output * c_water / 3600.0
-            water_ua += exchange_ua
-            water_source_w += exchange_ua * weather.outdoor_temperature_c
-        if water_ua > 0:
-            water_equilibrium = (
-                self.config.water_air_ua_w_k * state.air_temperature_c + water_source_w
-            ) / water_ua
-            state.water_temperature_c = water_equilibrium + (
-                state.water_temperature_c - water_equilibrium
-            ) * math.exp(-water_ua * dt_seconds / c_water)
-        else:
-            state.water_temperature_c += water_source_w * dt_seconds / c_water
+            water_outdoor_ua += effects.get("water_exchange_per_hour", 0.0) * output * c_water / 3600.0
+
+        # Air and water exchange heat through water_air_ua. Both nodes are solved
+        # together (step 17), so what the water gains the air loses:
+        #   C_a dTa/dt = air_ua (To - Ta) + S_a - Q,  C_w dTw/dt = Q + wo_ua (To - Tw) + S_w,
+        #   Q = water_air_ua (Ta - Tw)
+        # exactly over the substep (constant inputs), as before for each node alone.
+        coupling = self.config.water_air_ua_w_k
+        t_out = weather.outdoor_temperature_c
+        (state.air_temperature_c, state.water_temperature_c), integral = _two_node_step(
+            (c_air, c_water),
+            ((air_ua + coupling, -coupling), (-coupling, coupling + water_outdoor_ua)),
+            (air_ua * t_out + air_source_w, water_outdoor_ua * t_out + water_source_w),
+            (state.air_temperature_c, state.water_temperature_c),
+            dt_seconds,
+        )
+        air_to_water_j = coupling * (integral[0] - integral[1])
+        balance = self._heat_balance
+        balance["air_to_water_j"] += air_to_water_j
+        balance["air_outdoor_j"] += air_ua * (t_out * dt_seconds - integral[0])
+        balance["air_source_j"] += air_source_w * dt_seconds
+        balance["water_outdoor_j"] += water_outdoor_ua * (t_out * dt_seconds - integral[1])
+        balance["water_source_j"] += water_source_w * dt_seconds
+        balance["air_storage_j"] += c_air * (state.air_temperature_c - self._heat_start[0])
+        balance["water_storage_j"] += c_water * (state.water_temperature_c - self._heat_start[1])
 
         if self.config.flow_reference_l_min is not None:
             state.flow_ratio = self._flow_ratio(equipment.values(), outputs)
