@@ -26,6 +26,12 @@ class PhysicalState:
     daily_dli_mol_m2: float = 0.0
     dli_day_index: int = 0
     daily_dli_history: list[float] = field(default_factory=list)
+    # local day boundary: seconds from local midnight at the run start, and where that came from
+    local_day_offset_seconds: float = 0.0
+    day_boundary_source: str = "assumed: run starts at local midnight"
+    dli_day_seconds: float = 0.0
+    # closed days: {"day_index", "dli_mol_m2", "hours", "complete"}
+    daily_dli_days: list[dict] = field(default_factory=list)
     stress_dose: Dict[str, float] = field(default_factory=dict)
     battery_soc: float = 0.5
     battery_health: float = 1.0

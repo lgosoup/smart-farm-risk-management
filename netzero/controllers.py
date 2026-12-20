@@ -20,6 +20,9 @@ from .criteria import (
     PREDICTION_ROLES,
     Criteria,
     dli_outlook,
+    local_date,
+    local_hours_left,
+    local_seconds_since_midnight,
     readings_from_observation,
 )
 from .model import LearnedDynamics
@@ -42,6 +45,8 @@ class Context:
     grid: GridProfile
     time_h: Optional[float] = None
     step_h: float = 1.0
+    # ISO-8601 time of this decision with its UTC offset (local day, DLI); None if unknown
+    timestamp: Optional[str] = None
 
     def at(self, k: int = 0) -> float:
         """Time (hours since run start) of the state k control steps ahead."""
@@ -261,6 +266,40 @@ class FuzzyOptimizer(Controller):
                         need.append(role)
         return need
 
+    _first_timestamp: Optional[str] = None
+
+    def _observed_safety(self, obs, ctx, observed, daylight: bool) -> Dict[str, object]:
+        """What the observation says against the shared criteria, on every return path."""
+        ts = getattr(ctx, "timestamp", None)
+        if ts and self._first_timestamp is None:
+            self._first_timestamp = ts
+        hours_left = local_hours_left(ts) if ts else None
+        # the day the run started in is partial unless the run started at local midnight
+        partial = bool(ts and self._first_timestamp and local_date(ts) == local_date(self._first_timestamp)
+                       and local_seconds_since_midnight(self._first_timestamp) > 0)
+        try:
+            dli_value = obs["DLI"] if (getattr(obs, "valid_mask", None) or {}).get("DLI", True) else None
+        except (KeyError, TypeError, ValueError):
+            dli_value = None
+        dli_bounds = self.criteria.bounds.get("dli") or (None, None)
+        return {
+            "daylight": daylight,
+            "observed_outside": sorted(observed.outside),
+            "observed_dangers": sorted(observed.dangers),
+            "uncertain": {
+                "missing": sorted(observed.missing),
+                "not_predicted": sorted(n for n in observed.outside if PREDICTION_ROLES.get(n) != "learned"),
+                "local_time": None if ts else "no timestamp: day boundary unknown",
+            },
+            "dli": {
+                "value": dli_value,
+                "hours_left": hours_left,
+                "partial_day": partial,
+                "outlook": dli_outlook(float(dli_value), dli_bounds, hours_left, None, partial_day=partial)
+                if dli_value is not None else "unknown",
+            },
+        }
+
     def _needed_sign(self, name: str, value: Optional[float], daylight: bool) -> int:
         """+1 below the safety bounds, -1 above, 0 inside or unknown."""
         bounds = self.criteria.bounds.get(self.criteria.resolve(name, daylight))
@@ -415,23 +454,25 @@ class FuzzyOptimizer(Controller):
 
     # ------------------------------------------------------------------
     def decide(self, obs: Mapping[str, float], ctx: Context) -> Tuple[Control, Dict[str, object]]:
+        daylight = ctx.climate.sun(_at(ctx, 0)) > 0
+        readings = readings_from_observation(obs)
+        observed = self.criteria.evaluate(readings, daylight=daylight)
+        observed_info = self._observed_safety(obs, ctx, observed, daylight)
         invalid = self._invalid_inputs(obs, ("water_temperature", "pH", "EC", "flow_ratio", "turbidity"))
         if invalid:
             u = self._safe_idle()
             self.prev = u
-            return u, {"mode": "sensor_invalid", "invalid_inputs": invalid}
+            return u, {"mode": "sensor_invalid", "invalid_inputs": invalid, "safety": observed_info}
         ev_now = self.crop.evaluate(obs)
         if not self.always and not ev_now.is_alert:
             u = self._safe_idle()
             self.prev = u
-            return u, {"mode": "monitor", "risk_now": ev_now.risk_score, "pred_next": self.model.predict(obs, u, ctx.climate.outdoor_temp(_at(ctx, 0)), ctx.climate.sun(_at(ctx, 0)))}
+            return u, {"mode": "monitor", "risk_now": ev_now.risk_score, "safety": observed_info,
+                       "pred_next": self.model.predict(obs, u, ctx.climate.outdoor_temp(_at(ctx, 0)), ctx.climate.sun(_at(ctx, 0)))}
 
         # horizon counts control steps; the k-th prediction uses inputs at _at(ctx, k)
         t, clim, grid = _at(ctx, 0), ctx.climate, ctx.grid
         idle = self._safe_idle()
-        daylight = clim.sun(t) > 0
-        readings = readings_from_observation(obs)
-        observed = self.criteria.evaluate(readings, daylight=daylight)
         candidates = self.facility.candidates(self.needed_functions(obs, daylight), self.unavailable)
         report = dict(self.facility.last_candidate_report)
         if not candidates:
@@ -496,29 +537,11 @@ class FuzzyOptimizer(Controller):
             reason = "모든 후보가 위험선을 넘는다고 예측됨: 위반이 가장 작은 후보 선택 (" + ", ".join(safety_detail["dangers"]) + ")"
         elif safety_key[1] > 0:
             reason = "모든 후보가 기준 범위 밖으로 예측됨: 이탈이 가장 작은 후보 선택 (" + ", ".join(safety_detail["outside"]) + ")"
-        hours_left = 24.0 - (ctx.time_h % 24.0) if getattr(ctx, "time_h", None) is not None else None
-        dli_lo = (self.criteria.bounds.get("dli") or (None, None))[0]
-        try:
-            dli_value = obs["DLI"] if (getattr(obs, "valid_mask", None) or {}).get("DLI", True) else None
-        except (KeyError, TypeError, ValueError):
-            dli_value = None
         safety_info = {
-            "daylight": daylight,
+            **observed_info,
             "key": {"predicted_dangers": safety_key[0], "predicted_outside": safety_key[1],
                     "deviation": safety_key[2], "unaddressed_observed": safety_key[3]},
             "predicted": safety_detail,
-            "observed_outside": sorted(observed.outside),
-            "observed_dangers": sorted(observed.dangers),
-            "uncertain": {
-                "missing": sorted(observed.missing),
-                "not_predicted": sorted(n for n in observed.outside if PREDICTION_ROLES.get(n) != "learned"),
-            },
-            "dli": {
-                "value": dli_value,
-                "hours_left": hours_left,
-                "outlook": dli_outlook(float(dli_value), dli_lo, hours_left or 0.0, None)
-                if dli_value is not None else "unknown",
-            },
             "reason": reason,
         }
         self.prev = dict(u)

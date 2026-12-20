@@ -160,12 +160,10 @@ def advance_rootzone_crop(
         "EC": ec_temp_compensated,
         "pH": state.ph,
     }
-    day_index = int(state.time_seconds // 86400)
-    if day_index != state.dli_day_index:
-        state.daily_dli_history.append(state.daily_dli_mol_m2)
-        state.daily_dli_mol_m2 = 0.0
-        state.dli_day_index = day_index
+    # light of this substep belongs to the local day it starts in; the environment
+    # closes the day at local midnight (HydroponicEnvironment._roll_local_day)
     state.daily_dli_mol_m2 += ppfd_total * dt_seconds * 1e-6
+    state.dli_day_seconds += dt_seconds
 
     if crop is not None:
         for name, (lower, upper) in crop.target_ranges.items():

@@ -115,11 +115,15 @@ def test_local_midnight_and_dli_outlook():
     assert local_hours_left("2023-01-01T15:00:00Z") == pytest.approx(9.0)    # UTC day, not KST
     with pytest.raises(ValueError):
         local_hours_left("2023-01-01T12:00:00")
-    lo = CRIT.bounds["dli"][0]
-    assert dli_outlook(lo, lo, 0.0, None) == "met"
-    assert dli_outlook(lo - 3, lo, 2.0, 2.0) == "reachable"
-    assert dli_outlook(lo - 3, lo, 1.0, 2.0) == "unreachable"
-    assert dli_outlook(lo - 3, lo, 10.0, None) == "unknown"              # no light model: say so
+    b = CRIT.bounds["dli"]
+    lo, hi = b
+    assert dli_outlook(lo, b, 0.0, None) == "met"
+    assert dli_outlook(hi + 0.1, b, 10.0, None) == "above_upper"           # accumulation alone decides
+    assert dli_outlook(lo - 3, b, 2.0, 2.0) == "reachable"
+    assert dli_outlook(lo - 3, b, 1.0, 2.0) == "unreachable"
+    assert dli_outlook(lo - 3, b, 10.0, None) == "unknown"                # no light model: say so
+    assert dli_outlook(lo - 3, b, None, 2.0) == "unknown"                 # no local time
+    assert dli_outlook(lo - 3, b, 0.5, 2.0, partial_day=True) == "partial_day"
 
 
 def test_prediction_roles_are_explicit():
@@ -173,8 +177,92 @@ def test_d_precool_credit_cannot_override_the_water_limit():
     # 02에서 남긴 D의 수온 초과 위험: 예냉 가치 항이 커도 안전 순위가 먼저다
     weights = OptimizerWeights(energy=1e6, range_tolerance=100.0)
     ctrl = make_controller("D", _greenhouse(), BASIL, weights=weights)
-    u, info = ctrl.decide(_obs(water_temperature=27.2), _ctx(outdoor=22.0, time_h=12.0))
+    ctx = replace(_ctx(outdoor=22.0, time_h=12.0), timestamp="2023-07-01T12:00:00+09:00")
+    u, info = ctrl.decide(_obs(water_temperature=27.2), ctx)
     assert info["precool"]
     assert "water_temperature" not in info["safety"]["predicted"]["outside"]
     assert ctrl.facility.energy_wh(u) > ctrl.facility.energy_wh(ctrl.facility.idle_control())
     assert info["safety"]["dli"]["hours_left"] == pytest.approx(12.0)
+
+
+# ---------------------------------------------------------------------------
+# seq 21 반려: 실제 timestamp 기준 하루 경계 (23:30 시작 → 자정 → 00:15)
+from hydroponic_env.config import EnvironmentConfig, EquipmentConfig, WeatherPoint
+from hydroponic_env.environment import HydroponicEnvironment
+
+LED = EquipmentConfig("led", "min", (0.0, 15.0), effects_per_hour_at_full_output={"led_ppfd_umol_m2_s": 200.0},
+                      actuator_tau_seconds=1e-3)
+
+
+def _night_env(start="2023-07-01T23:30:00+09:00"):
+    env = HydroponicEnvironment(EnvironmentConfig(facility_id="t", equipment=(LED,)))
+    obs, _ = env.reset(seed=0, weather=WeatherPoint(timestamp=start))
+    return env, obs
+
+
+def test_environment_closes_the_day_at_local_midnight_and_keeps_the_total():
+    env, _ = _night_env()
+    assert env.state.local_day_offset_seconds == 23.5 * 3600 and "timestamp" in env.state.day_boundary_source
+    r1 = env.step({"led": 15.0})                                   # 23:30-23:45
+    assert r1.info["diagnostics"]["completed_days"] == []
+    r2 = env.step({"led": 15.0})                                   # 23:45-00:00: day closes
+    (day,) = r2.info["diagnostics"]["completed_days"]
+    assert day["hours"] == pytest.approx(0.5) and not day["complete"]
+    assert day["dli_mol_m2"] == pytest.approx(200.0 * 1800 * 1e-6, rel=1e-6)   # full total preserved
+    assert env.state.daily_dli_mol_m2 == 0.0                        # 00:00 belongs to the new day
+    assert r2.observation.values["DLI"] == 0.0
+    r3 = env.step({"led": 15.0})                                   # 00:00-00:15
+    assert r3.info["diagnostics"]["completed_days"] == []
+    assert env.state.daily_dli_mol_m2 == pytest.approx(200.0 * 900 * 1e-6, rel=1e-6)
+
+
+def test_without_timestamp_the_boundary_is_marked_as_assumed():
+    env = HydroponicEnvironment(EnvironmentConfig(facility_id="t"))
+    env.reset(seed=0)
+    assert env.state.day_boundary_source.startswith("assumed")
+
+
+def test_controller_uses_the_decision_timestamp_on_every_path():
+    env, obs = _night_env()
+    ctrl = make_controller("B", _greenhouse(), BASIL)               # B returns early (monitor) when calm
+    seen = []
+    for ts in ("2023-07-01T23:30:00+09:00", "2023-07-01T23:45:00+09:00", "2023-07-02T00:00:00+09:00",
+               "2023-07-02T00:15:00+09:00"):
+        values = dict(_obs(), DLI=obs.values["DLI"], DO=1.0)    # DO under the danger line
+        u, info = ctrl.decide(values, replace(_ctx(), timestamp=ts))
+        assert info["mode"] == "monitor"
+        seen.append((info["safety"]["dli"]["hours_left"], info["safety"]["dli"]["partial_day"],
+                     info["safety"]["dli"]["value"], info["safety"]["observed_dangers"]))
+        obs = env.step({"led": 15.0}).observation
+    assert [round(h, 2) for h, *_ in seen] == [0.5, 0.25, 24.0, 23.75]
+    assert [p for _, p, *_ in seen] == [True, True, False, False]
+    assert seen[2][2] == 0.0                                        # right after midnight: today's DLI, not yesterday's
+    assert all(d == ["do"] for *_, d in seen)                       # observed danger kept on the early return
+    _, info = make_controller("B", _greenhouse(), BASIL).decide(_obs(), _ctx())
+    assert info["safety"]["dli"]["hours_left"] is None
+    assert info["safety"]["uncertain"]["local_time"].startswith("no timestamp")
+
+
+def test_safety_does_not_judge_a_partial_day_as_24_hours():
+    safety = Safety(BASIL)
+    safety.close_day(0.2, complete=False)
+    assert safety.stats["dli_unjudged_days"] == 1 and safety.stats["dli_hours"] == 0
+    safety.close_day(0.2, complete=True)                            # a full day with too little light is judged
+    assert safety.stats["dli_hours"] == 24 and safety.stats["dli_outside_h"] == 24
+
+
+def test_physical_episode_starting_before_midnight_closes_a_partial_day():
+    from datetime import datetime, timedelta
+
+    from netzero.experiment import run_physical_episode
+
+    start = datetime.fromisoformat("2023-01-01T23:00:00+09:00")
+    result = run_physical_episode(
+        "evaluation_greenhouse", "A", crop="basil", with_trace=False,
+        hourly_weather=[WeatherPoint(timestamp=(start + timedelta(hours=h)).isoformat()) for h in range(24)],
+    )
+    m = result.metrics
+    # 23:00-24:00 closes at local midnight as a 1-hour day and is not judged as a whole day;
+    # the next day (00:00-23:00) is still open when the run ends
+    assert m["dli_unjudged_days"] == 1
+    assert m["dli_hours"] == 0

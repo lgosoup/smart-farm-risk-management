@@ -18,6 +18,16 @@ from .state import PhysicalState
 ActionInput = Union[Action, Mapping[str, float]]
 
 
+
+def _local_seconds_since_midnight(timestamp: str) -> Optional[float]:
+    """Seconds since local midnight of an ISO-8601 time; None without a UTC offset."""
+    from datetime import datetime
+
+    t = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    if t.utcoffset() is None:
+        return None
+    return t.hour * 3600.0 + t.minute * 60.0 + t.second + t.microsecond / 1e6
+
 class HydroponicEnvironment:
     """Physical state simulator; it contains no controller or reward logic."""
 
@@ -88,6 +98,12 @@ class HydroponicEnvironment:
             actuator_on_seconds={item.equipment_id: 0.0 for item in self.config.equipment},
             actuator_off_seconds={item.equipment_id: item.min_off_seconds for item in self.config.equipment},
         )
+        start_ts = (weather or self.config.default_weather).timestamp
+        offset = _local_seconds_since_midnight(start_ts) if start_ts else None
+        if offset is not None:
+            self.state.local_day_offset_seconds = offset
+            self.state.day_boundary_source = f"timestamp {start_ts}"
+        self.state.dli_day_index = int(self.state.local_day_offset_seconds // 86400)
         self.state.pump_protected = self.state.reservoir_volume_l <= self.config.reservoir.pump_cutoff_l
         if self.config.flow_reference_l_min is not None and not self.state.pump_protected:
             # A continuously running circulation loop is already primed at reset.
@@ -219,6 +235,7 @@ class HydroponicEnvironment:
         ion_flows: Dict[str, Dict[str, float]] = {}
         water_residual = 0.0
         vapor_residual = 0.0
+        completed_days = []
         pump_ids = self.pump_ids()
         protected_seconds = 0.0
         protection_volume_l: Optional[float] = None
@@ -447,6 +464,9 @@ class HydroponicEnvironment:
                                - rootzone_info["condensate_kg"] - rootzone_info["vapor_storage_change_kg"])
             resource_deltas["transpiration_l"] = resource_deltas.get("transpiration_l", 0.0) + actual_transpiration * hours
             state.time_seconds += dt_seconds
+            closed_day = self._roll_local_day()
+            if closed_day is not None:
+                completed_days.append(closed_day)
 
         self.step_count += 1
         observation = self._observe(active_weather)
@@ -474,6 +494,8 @@ class HydroponicEnvironment:
             "diagnostics": {
                 "water_balance_residual_l": water_residual,
                 "vapor_balance_residual_kg": vapor_residual,
+                "completed_days": completed_days,
+                "day_boundary_source": state.day_boundary_source,
                 "air_dry_mass_kg": self.config.effective_air_dry_mass_kg,
                 "pump_protection": {
                     "devices": list(pump_ids),
@@ -533,6 +555,23 @@ class HydroponicEnvironment:
     def evaluation_trace(self):
         """Return a copy of truth-bearing trace; do not pass it to a controller."""
         return copy.deepcopy(self.trace)
+
+    def _roll_local_day(self) -> Optional[dict]:
+        """Close the daily light total at local midnight. A day the run did not
+        cover in full (started after midnight) is marked incomplete."""
+        state = self._require_state()
+        day = int((state.time_seconds + state.local_day_offset_seconds) // 86400)
+        if day == state.dli_day_index:
+            return None
+        hours = state.dli_day_seconds / 3600.0
+        record = {"day_index": state.dli_day_index, "dli_mol_m2": state.daily_dli_mol_m2,
+                  "hours": hours, "complete": hours >= 24.0 - 1e-6}
+        state.daily_dli_days.append(record)
+        state.daily_dli_history.append(state.daily_dli_mol_m2)
+        state.daily_dli_mol_m2 = 0.0
+        state.dli_day_seconds = 0.0
+        state.dli_day_index = day
+        return dict(record)
 
     def pump_ids(self) -> Tuple[str, ...]:
         """Circulation pumps: devices that move solution (flow effects)."""

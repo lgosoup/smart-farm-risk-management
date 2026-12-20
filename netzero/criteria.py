@@ -164,21 +164,45 @@ def readings_from_observation(obs: Mapping[str, float]) -> Dict[str, Optional[fl
 
 # ---------------------------------------------------------------------------
 # DLI: daily total against what is left of the local day
-def local_hours_left(timestamp: str) -> float:
-    """Hours until the next local midnight of an ISO-8601 time with an offset.
-    Exactly at local midnight a whole day (24 h) is left."""
+def _parse_local(timestamp: str) -> datetime:
     t = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
     if t.utcoffset() is None:
         raise ValueError("timestamp needs a UTC offset to find local midnight")
-    elapsed = t.hour + t.minute / 60.0 + t.second / 3600.0 + t.microsecond / 3.6e9
-    return 24.0 - elapsed
+    return t
 
 
-def dli_outlook(dli_so_far: float, lower: Optional[float], hours_left: float,
-                max_rate_mol_m2_h: Optional[float]) -> str:
-    """met | reachable | unreachable | unknown (no light model to say)."""
+def local_seconds_since_midnight(timestamp: str) -> float:
+    t = _parse_local(timestamp)
+    return t.hour * 3600.0 + t.minute * 60.0 + t.second + t.microsecond / 1e6
+
+
+def local_date(timestamp: str) -> str:
+    return _parse_local(timestamp).date().isoformat()
+
+
+def local_hours_left(timestamp: str) -> float:
+    """Hours until the next local midnight of an ISO-8601 time with an offset.
+    Exactly at local midnight a whole day (24 h) is left."""
+    return 24.0 - local_seconds_since_midnight(timestamp) / 3600.0
+
+
+def dli_outlook(dli_so_far: float, bounds: Bounds, hours_left: Optional[float],
+                max_rate_mol_m2_h: Optional[float], *, partial_day: bool = False) -> str:
+    """Daily-light outlook from what has accumulated so far.
+
+    above_upper  the total already exceeds the upper bound (accumulation alone decides)
+    met          the lower bound is already reached
+    partial_day  the run started after local midnight: the day cannot be judged as 24 h
+    unknown      no light model (max rate) or no local time to say more
+    reachable / unreachable  with a max rate and the hours left
+    """
+    lower, upper = bounds
+    if upper is not None and dli_so_far > upper:
+        return "above_upper"
     if lower is None or dli_so_far >= lower:
         return "met"
-    if max_rate_mol_m2_h is None:
+    if partial_day:
+        return "partial_day"
+    if max_rate_mol_m2_h is None or hours_left is None:
         return "unknown"
     return "reachable" if dli_so_far + max(0.0, hours_left) * max_rate_mol_m2_h >= lower else "unreachable"

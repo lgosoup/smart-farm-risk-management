@@ -112,10 +112,24 @@ class Safety:
         if self.active:
             self.today_danger_h += hours
         if end_day:
-            if self.record("dli", state.daily_dli_mol_m2, 24):
+            self.close_day(state.daily_dli_mol_m2, complete=True)
+
+    def close_day(self, dli_total, complete=True):
+        """Judge a finished local day on its daily light total.
+
+        A day the run did not cover in full (it started after local midnight)
+        is not judged as a 24 h day: its DLI is not recorded and the day is
+        counted in dli_unjudged_days. Its other hours are judged as usual."""
+        if complete:
+            if self.record("dli", dli_total, 24):
                 self.good += self.today
             self.danger_h += 24 if "dli" in self.active else self.today_danger_h
-            self.today = self.today_danger_h = 0
+        else:
+            self.stats["dli_unjudged_days"] += 1
+            self.good += self.today
+            self.danger_h += self.today_danger_h
+        self.active.discard("dli")
+        self.today = self.today_danger_h = 0
 
     def metrics(self, unmet, essential=0.0):
         policy = self.policy

@@ -496,6 +496,7 @@ def run_physical_episode(
             grid=_IssuedGridView(scenario, current_step, step_minutes),
             time_h=current_step / steps_per_hour,
             step_h=step_minutes / 60.0,
+            timestamp=decision_context.timestamp,
         ),
     )
     controller_adapter.reset(ControllerRunInfo(
@@ -604,7 +605,11 @@ def run_physical_episode(
         if safety:
             safety.step(state, crop_state, config.air_pressure_kpa,
                         scenario.weather_at(step).solar_w_m2 > 0,
-                        (step+1) % (24*steps_per_hour) == 0, 1/steps_per_hour)
+                        False, 1/steps_per_hour)
+            # days are closed at local midnight by the environment, with the finished
+            # day's total (the new day has already started counting)
+            for day in native_result.info["diagnostics"]["completed_days"]:
+                safety.close_day(day["dli_mol_m2"], complete=day["complete"])
         evaluation = crop_model.evaluate(crop_state)
         in_range += int(crop_model.in_optimal_range(evaluation))
         do_below_min_steps += int(state.dissolved_oxygen_mg_l < DO_MIN_MG_L)
