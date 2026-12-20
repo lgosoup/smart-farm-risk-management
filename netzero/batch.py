@@ -15,6 +15,7 @@ from hydroponic_env.scenarios import ScenarioEvent
 from .experiment import run_physical_episode
 from .facility import load_facility
 from .power import SITES, load_power
+from .run_info import base_commit
 from .safety import DEFAULT_POLICY, SafetyPolicy, add_safety_options
 
 
@@ -64,6 +65,7 @@ def group(job, policy=DEFAULT_POLICY):
         auxiliary_load_w=aux,
     )
     rows = []
+    commit = base_commit() or {}
     for weak, events in [(False, ()), (True, outage)]:
         for power, supply in [("grid", normal), ("pv", solar)]:
             base = (
@@ -86,6 +88,17 @@ def group(job, policy=DEFAULT_POLICY):
                             scenario=scenario,
                             primary=primary,
                             label=f"{label}-{power}",
+                            environment="physical",
+                            # one simulation run per run_key; S1 and S2 rows on the normal
+                            # grid repeat the same runs, so never add them up across scenarios
+                            run_key=f"{site}|{crop}|{month or 'year'}|{facility}|{aux}|{power}|"
+                                    f"{'outage' if weak else 'normal'}|{label}",
+                            shared_scenarios="S3" if weak else "S1,S2",
+                            safety_minimum_rate=policy.minimum_rate,
+                            safety_allowed_danger_h=policy.allowed_danger_h,
+                            safety_unmet_scope=policy.unmet_scope,
+                            base_commit=commit.get("commit"),
+                            base_commit_tracked_changes=commit.get("tracked_changes"),
                             grid=grid,
                             basis="CO2" if site == "danang" else "CO2e",
                             aux_w=aux,

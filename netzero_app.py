@@ -101,8 +101,35 @@ def results_from_dicts(dicts: Sequence[Dict[str, object]]) -> List[EpisodeResult
             crop=d["crop"], climate=d["climate"], days=d["days"], seed=d["seed"], metrics=d["metrics"],
             series=d.get("series") or {}, learned_coefficients=d.get("learned_coefficients"),
             runtime_sec=float(d.get("runtime_sec") or 0.0),
+            environment=str(d.get("environment") or "legacy"),
+            episode_config=d.get("episode_config"),
         ))
     return res
+
+
+def run_info_table(results: Sequence[EpisodeResult]) -> pd.DataFrame:
+    """제어기별로 무엇으로 평가했는지: 실행 환경, 제어기, 설정 출처, 평가 정책, 기준 커밋."""
+    rows = []
+    for r in results:
+        info = (r.episode_config or {}).get("run_info") or {}
+        ctrl = info.get("controller") or {}
+        src = info.get("config_source") or {}
+        crop_layer = src.get("crop") or {}
+        improvement = src.get("improvement") or {}
+        commit = info.get("base_commit") or {}
+        policy = info.get("evaluation_policy")
+        rows.append({
+            "운전 방식": _nm(r.controller),
+            "실행 환경": info.get("environment", "기록 없음"),
+            "운영 경로 여부": "아님(시뮬레이션)" if info.get("operational_path") is False else "기록 없음",
+            "에너지 비용 출처": ctrl.get("energy_cost_source"),
+            "작물 설정 출처": crop_layer.get("source"),
+            "개선 상태": "적용" if improvement.get("applied") else f"미적용({improvement.get('reason', '')})",
+            "평가 정책": json.dumps(policy, ensure_ascii=False) if isinstance(policy, dict) else policy,
+            "기준 커밋": (str(commit.get("commit", ""))[:10] + (" +수정" if commit.get("tracked_changes") else ""))
+            if commit else "확인 불가",
+        })
+    return pd.DataFrame(rows)
 
 
 def device_table(facility_name: str) -> pd.DataFrame:
@@ -361,6 +388,11 @@ def main() -> None:
     else:
         st.info("비교 지표는 '흔한 방식'과 '탄소 반영'을 모두 선택해야 표시됩니다.")
     st.dataframe(summary_table(results), hide_index=True, use_container_width=True)
+    st.warning("이 화면은 화면 시연용 가상 농장(legacy VirtualFarm, 1시간 단계)의 결과다. "
+               "평가용 물리 모델(hydroponic_env, `python -m netzero.experiment --environment physical`, `netzero.batch`)과 "
+               "운영 경로(orchestrator.py)와는 다르며, 수치를 서로 합치거나 바꿔 쓰지 않는다.")
+    with st.expander("실행 조건 (환경·제어기·설정 출처·평가 정책·기준 커밋)"):
+        st.dataframe(run_info_table(results), hide_index=True, use_container_width=True)
     with st.expander("운전 방식 설명"):
         for k in r_ctrls:
             st.markdown(f"- **{_nm(k)}**: {CONTROLLER_DESCRIPTIONS.get(k, '')}")

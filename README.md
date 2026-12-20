@@ -335,6 +335,18 @@ Engineering assumptions for this evaluation:
   Fertilizer and embodied emissions are excluded. Historical simulated
   percentages elsewhere in this README predate this evaluation.
 
+#### Which model and conditions produced a result
+
+Every result records `episode_config.run_info`: the environment (`physical`
+evaluation model or `legacy_virtual_farm` screen demo, never the operational
+`orchestrator.py` path), the controller and its energy cost source, the crop
+and improvement settings that were applied, the safety policy and the git
+commit (`base_commit`, with a flag for uncommitted changes). `netzero.batch`
+writes the same as CSV columns, plus `run_key` and `shared_scenarios`: S1 and
+S2 rows on the normal grid repeat the same runs, so do not add their savings
+together. See `docs/평가_조건과_인계.md` for the base commits, what changed in
+the KPIs and what to re-run.
+
 #### Configurable safety policy
 
 Both `netzero.batch` and physical `netzero.experiment` accept these options.

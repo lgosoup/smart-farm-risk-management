@@ -42,6 +42,7 @@ from hydroponic_env.equipment_data import (
 )
 from hydroponic_env.metrics import paired_seed_differences, summarize_samples
 from .energy_estimate import EnergyEstimator
+from .run_info import run_info
 from .safety import DEFAULT_POLICY, Safety, SafetyPolicy, add_safety_options
 from hydroponic_env.scenarios import ScenarioEvent, WeatherGridScenario, build_climate_scenario
 
@@ -404,7 +405,12 @@ def run_episode(
         series=s,  # type: ignore[arg-type]
         learned_coefficients=ctrl.model.coefficients() if ctrl.model is not None and ctrl.model.learn else None,
         runtime_sec=time.time() - t0,
-        episode_config={"grid": _grid_info(grid_p)},
+        episode_config={
+            "grid": _grid_info(grid_p),
+            "run_info": run_info(
+                "legacy_virtual_farm", ctrl, crop_model, energy_source="rated power (legacy path)",
+                evaluation_policy="legacy metrics (in-range rate, alarm hours); no safety pass/fail"),
+        },
     )
 
 
@@ -757,6 +763,12 @@ def run_physical_episode(
         runtime_sec=time.time() - t0,
         environment="hydroponic_physical",
         episode_config={
+            "run_info": run_info(
+                "physical", controller, crop_model,
+                evaluation_policy=safety_policy if safety else f"no shared safety criteria for crop {crop}",
+                energy_source=("estimate: public specification, observed SOC, issued weather and grid"
+                               if hasattr(controller, "set_energy_estimator")
+                               else "not costed (threshold controller)")),
             "grid": _grid_info(grid_profile),
             "scenario_id": scenario.scenario_id,
             "site_id": scenario.site_id,
