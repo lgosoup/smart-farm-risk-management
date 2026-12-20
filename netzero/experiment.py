@@ -232,6 +232,43 @@ def _scope_and_kpi(
     return out
 
 
+def _supply_metrics(totals: Mapping[str, float], energy: EnergyConfig,
+                    battery_end: Mapping[str, float]) -> Dict[str, object]:
+    """PV, battery and grid shares with stated numerators and denominators (step 13).
+
+    served load L = devices + auxiliary actually served; requested = L + unmet.
+    PV P splits into PV->load, PV->battery (charge), export and curtailment.
+    Renewable energy to the load R = PV->load + battery->load drawn from PV-charged
+    energy (delivered, after discharge loss). Battery->load from the energy stored
+    at the start is not renewable from this run and is reported apart.
+
+      scr                    = (P - export - curtailment) / P       PV used on site (load or battery)
+      renewable_load_share   = R / L                                 share of the served load
+      ssr                    = R / (L + unmet)                       share of the requested load
+    None when the denominator is 0. No clipping: each share is <= 1 by construction."""
+    pv = totals["pv_kwh"]
+    served = totals["total_load_kwh"]
+    requested = served + totals["unmet_load_kwh"]
+    renewable = totals["pv_to_load_kwh"] + totals["battery_pv_to_load_kwh"]
+    on_site = pv - totals["grid_export_kwh"] - totals["pv_curtailment_kwh"]
+    start_wh = energy.battery_initial_soc * energy.battery_capacity_wh
+    return {
+        "scr": on_site / pv if pv > 0 else None,
+        "ssr": renewable / requested if requested > 0 else None,
+        "renewable_load_share": renewable / served if served > 0 else None,
+        "pv_to_load_kwh": totals["pv_to_load_kwh"],
+        "pv_to_battery_kwh": totals["battery_charge_kwh"],
+        "pv_curtailment_kwh": totals["pv_curtailment_kwh"],
+        "battery_to_load_kwh": totals["battery_discharge_kwh"],
+        "battery_pv_to_load_kwh": totals["battery_pv_to_load_kwh"],
+        "battery_initial_to_load_kwh": totals["battery_initial_to_load_kwh"],
+        "battery_loss_kwh": totals["battery_charge_loss_kwh"] + totals["battery_discharge_loss_kwh"],
+        "battery_start_kwh": start_wh / 1000.0,
+        "battery_end_kwh": (battery_end["initial_wh"] + battery_end["pv_wh"]) / 1000.0,
+        "battery_end_pv_kwh": battery_end["pv_wh"] / 1000.0,
+    }
+
+
 def _adaptation_hours(errors: Sequence[float], threshold: float, window: int = 24) -> Optional[int]:
     """First hour after which the rolling mean error stays below threshold for a full window."""
     n = len(errors)
@@ -562,6 +599,9 @@ def run_physical_episode(
         "pv_self_consumption_kwh", "carbon_kg", "cost", "unmet_load_kwh", "water_in_l",
         "water_out_l", "essential_unmet_kwh", "battery_throughput_kwh", "fuel_kwh", "fuel_co2_kg",
         "nutrient_ml", "stock_solution_l", "liquid_discharge_l", "vapor_water_out_l",
+        "battery_charge_kwh", "battery_discharge_kwh", "pv_curtailment_kwh", "pv_to_load_kwh",
+        "battery_pv_to_load_kwh", "battery_initial_to_load_kwh", "battery_charge_loss_kwh",
+        "battery_discharge_loss_kwh",
     )}
     has_fuel = any(item.fuel_efficiency is not None for item in config.equipment)
     do_below_min_steps = do_below_target_steps = water_over_limit_steps = 0
@@ -742,7 +782,9 @@ def run_physical_episode(
     }
     metrics.update(_scope_and_kpi(  # type: ignore[arg-type]
         totals["carbon_kg"], energy_kwh=totals["device_load_kwh"],
-        renewable_kwh=totals["pv_self_consumption_kwh"], total_load_kwh=totals["total_load_kwh"],
+        # PV -> load plus battery -> load from PV-charged energy (not charging, not the start store)
+        renewable_kwh=totals["pv_to_load_kwh"] + totals["battery_pv_to_load_kwh"],
+        total_load_kwh=totals["total_load_kwh"],
         # nutrient: dosed concentrate volume; drain: liquid discharge only (drain, leak,
         # overflow), not evaporation/transpiration
         nutrient_ml=totals["nutrient_ml"], drain_water_l=totals["liquid_discharge_l"],
@@ -758,14 +800,12 @@ def run_physical_episode(
     metrics["temperature_only_states"] = sorted(  # type: ignore[assignment]
         k for k, v in support.items() if v == "temperature_only")
     area = facility.raw.get("cultivation_area_m2")
-    load = totals["total_load_kwh"]
-    requested = load + totals["unmet_load_kwh"]
-    local = max(0.0, load - totals["grid_import_kwh"])
+    metrics.update(_supply_metrics(totals, config.energy, adapter.environment.battery_origin_wh()))
     metrics.update(
-        kwh_m2_day=load / (area * days) if area else None,
+        kwh_m2_day=totals["total_load_kwh"] / (area * days) if area else None,
         co2_kg_m2_day=metrics["co2e_total_kg"] / (area * days) if area else None,
-        scr=totals["pv_self_consumption_kwh"] / totals["pv_kwh"] if totals["pv_kwh"] else None,
-        ssr=local / requested if requested else None,
+        # representative carbon comparison: total = electricity + heating fuel
+        carbon_basis="co2e_total_kg",
     )
     return EpisodeResult(
         facility=facility_name,
@@ -846,7 +886,8 @@ def compare_physical(
 def aggregate_physical_results(results: Sequence[EpisodeResult]) -> List[Dict[str, object]]:
     metric_names = (
         "in_range_rate", "alert_rate", "danger_hours", "mean_risk", "energy_kwh",
-        "grid_import_kwh", "carbon_kg", "cost_krw", "water_in_l", "unmet_load_kwh",
+        "grid_import_kwh", "carbon_kg", "co2e_electricity_kg", "co2e_heating_fuel_kg", "co2e_total_kg",
+        "cost_krw", "water_in_l", "unmet_load_kwh",
     )
     groups: Dict[tuple[str, str], List[EpisodeResult]] = {}
     for result in results:
@@ -862,7 +903,7 @@ def aggregate_physical_results(results: Sequence[EpisodeResult]) -> List[Dict[st
         if controller != "A" and baseline_rows:
             left = [{"seed": row.seed, **row.metrics} for row in baseline_rows]
             right = [{"seed": row.seed, **row.metrics} for row in rows]
-            for name in ("in_range_rate", "energy_kwh", "carbon_kg", "cost_krw"):
+            for name in ("in_range_rate", "energy_kwh", "carbon_kg", "co2e_total_kg", "cost_krw"):
                 diffs = paired_seed_differences(left, right, name)
                 paired[name + "_candidate_minus_A"] = summarize_samples(list(diffs.values()))
         out.append({
@@ -874,6 +915,10 @@ def aggregate_physical_results(results: Sequence[EpisodeResult]) -> List[Dict[st
             "fixed_states": rows[0].metrics.get("fixed_states"),
             "temperature_only_states": rows[0].metrics.get("temperature_only_states"),
             "paired_vs_A": paired,
+            "carbon_basis": "co2e_total_kg (electricity + heating fuel); carbon_kg is electricity only",
+            # savings are recognised only for runs that passed the safety evaluation
+            "safety_pass_runs": sum(1 for row in rows if row.metrics.get("safety_pass") is True),
+            "safety_evaluated_runs": sum(1 for row in rows if "safety_pass" in row.metrics),
         })
     return out
 

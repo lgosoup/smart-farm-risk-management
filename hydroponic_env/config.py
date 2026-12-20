@@ -616,9 +616,12 @@ class EnergyConfig:
             raise ValueError("battery degradation and thermal parameters are invalid")
         if self.battery_heat_c_per_kwh < 0:
             raise ValueError("battery_heat_c_per_kwh must be non-negative")
-        if self.grid_import_limit_w is not None and self.grid_import_limit_w < 0:
-            raise ValueError("grid_import_limit_w must be non-negative")
-        if self.grid_export_limit_w < 0 or not 0 <= self.grid_available_fraction <= 1:
+        if self.grid_import_limit_w is not None and not (
+            math.isfinite(self.grid_import_limit_w) and self.grid_import_limit_w >= 0
+        ):
+            raise ValueError("grid_import_limit_w must be a finite, non-negative number of watts (or None)")
+        if (not math.isfinite(self.grid_export_limit_w) or self.grid_export_limit_w < 0
+                or not 0 <= self.grid_available_fraction <= 1):
             raise ValueError("grid limits and availability are invalid")
 
 

@@ -60,6 +60,10 @@ class HydroponicEnvironment:
         self._availability_override = {}
         self._effect_scale = {item.equipment_id: 1.0 for item in self.config.equipment}
         self._sensor_faults = {}
+        # stored battery energy by origin (step 13): what was there at the start vs
+        # what PV put in during the run; discharges draw both in proportion
+        self._battery_initial_wh = self.config.energy.battery_initial_soc * self.config.energy.battery_capacity_wh
+        self._battery_pv_wh = 0.0
         bias_rng = random.Random(f"sensor-bias:{seed}")
         self._sensor_bias_draw = {
             name: max(-2.0 * sd, min(2.0 * sd, bias_rng.gauss(0.0, sd)))
@@ -229,6 +233,13 @@ class HydroponicEnvironment:
             "condensate_kg": 0.0,
             "fuel_kwh": 0.0,
             "fuel_co2_kg": 0.0,
+            # step 13 energy origins (kWh): PV straight to the load, battery to the load
+            # split by the origin of the stored energy, and conversion losses
+            "pv_to_load_kwh": 0.0,
+            "battery_pv_to_load_kwh": 0.0,
+            "battery_initial_to_load_kwh": 0.0,
+            "battery_charge_loss_kwh": 0.0,
+            "battery_discharge_loss_kwh": 0.0,
         }
         resource_deltas: Dict[str, float] = {}
         ion_residuals: Dict[str, float] = {}
@@ -292,6 +303,7 @@ class HydroponicEnvironment:
             dispatch["unmet_load_w"] = actual_unmet_w
 
             state.battery_soc = dispatch["battery_soc"]
+            self._settle_battery_origin(dispatch, dt_seconds, totals)
             throughput_kwh = dispatch["battery_throughput_wh"] / 1000.0
             state.battery_health = max(
                 0.0,
@@ -610,6 +622,49 @@ class HydroponicEnvironment:
         elif state.reservoir_volume_l <= reservoir.pump_cutoff_l:
             state.pump_protected = True
         return state.pump_protected
+
+    def _settle_battery_origin(self, dispatch: Mapping[str, float], dt_seconds: float,
+                               totals: Dict[str, float]) -> None:
+        """Book one substep's PV and battery flows by origin, without double counting.
+
+        PV splits into: to the load, into the battery, exported, curtailed (the
+        battery charges from PV surplus only, never from the grid). A discharge
+        delivers `battery_discharge_w` to the load and takes delivered / efficiency
+        out of the store, from the initial and the PV-charged energy in proportion
+        to what each holds. Charge loss = charge x (1 - efficiency)."""
+        energy = self.config.energy
+        h = dt_seconds / 3600.0
+        charge_wh = dispatch["battery_charge_w"] * h
+        delivered_wh = dispatch["battery_discharge_w"] * h
+        pv_direct_w = max(0.0, dispatch["pv_w"] - dispatch["battery_charge_w"]
+                          - dispatch["grid_export_w"] - dispatch["pv_curtailment_w"])
+        totals["pv_to_load_kwh"] += pv_direct_w * h / 1000.0
+        if energy.battery_capacity_wh <= 0:
+            return
+        stored_in = charge_wh * energy.battery_charge_efficiency
+        totals["battery_charge_loss_kwh"] += (charge_wh - stored_in) / 1000.0
+        self._battery_pv_wh += stored_in
+        taken = delivered_wh / energy.battery_discharge_efficiency if delivered_wh > 0 else 0.0
+        totals["battery_discharge_loss_kwh"] += (taken - delivered_wh) / 1000.0
+        held = self._battery_initial_wh + self._battery_pv_wh
+        pv_share = self._battery_pv_wh / held if held > 0 else 0.0
+        totals["battery_pv_to_load_kwh"] += delivered_wh * pv_share / 1000.0
+        totals["battery_initial_to_load_kwh"] += delivered_wh * (1.0 - pv_share) / 1000.0
+        self._battery_pv_wh -= taken * pv_share
+        self._battery_initial_wh -= taken * (1.0 - pv_share)
+        # keep the two stores consistent with the SOC the dispatch reports (clamping)
+        content = self._require_state().battery_soc * energy.battery_capacity_wh
+        held = max(0.0, self._battery_initial_wh) + max(0.0, self._battery_pv_wh)
+        if held > 0:
+            scale = content / held
+            self._battery_initial_wh = max(0.0, self._battery_initial_wh) * scale
+            self._battery_pv_wh = max(0.0, self._battery_pv_wh) * scale
+        else:
+            self._battery_initial_wh, self._battery_pv_wh = content, 0.0
+
+    def battery_origin_wh(self) -> Dict[str, float]:
+        """Energy now in the battery by origin (Wh): initial store and PV-charged."""
+        return {"initial_wh": self._battery_initial_wh, "pv_wh": self._battery_pv_wh}
 
     def _indoor_temperature_for(self, item: EquipmentConfig) -> float:
         state = self._require_state()

@@ -19,7 +19,12 @@ from .safety import DEFAULT_POLICY, SafetyPolicy, add_safety_options
 
 
 def savings(base, candidate, key):
-    if not (base["safety_pass"] and candidate["safety_pass"] and base[key]):
+    """Saving in % against the baseline, only when both runs passed the safety
+    evaluation (an unevaluated run is not a pass). Carbon uses co2e_total_kg
+    (electricity + heating fuel); carbon_kg is electricity only."""
+    if not (base.get("safety_pass") is True and candidate.get("safety_pass") is True):
+        return None
+    if base.get(key) is None or candidate.get(key) is None or not base[key]:
         return None
     return 100 * (base[key] - candidate[key]) / base[key]
 
