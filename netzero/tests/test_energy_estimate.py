@@ -146,7 +146,8 @@ def test_outage_leaves_load_unmet_and_buys_nothing():
     outage = GridPoint(TS, tariff_per_kwh=100.0, carbon_kg_per_kwh=0.45, availability_fraction=0.0)
     e = _run(est, {**PUMPS, "heat_pump_heat": FULL}, solar=0.0, grid=outage)
     assert e.grid_import_kwh == 0.0 and e.electricity_co2_kg == 0.0
-    assert e.unmet_kwh == pytest.approx(e.device_electric_kwh, rel=1e-9)
+    assert e.unmet_kwh == pytest.approx(e.requested_electric_kwh, rel=1e-9)
+    assert e.device_electric_kwh == 0.0 and all(v == 0.0 for v in e.served_control.values())
 
 
 # ---------------------------------------------------------------------------
@@ -209,7 +210,7 @@ def test_controller_reports_the_settled_estimate_and_keeps_the_observed_soc():
 
 def test_carbon_term_gives_no_gain_for_moving_the_same_purchase_under_an_annual_factor():
     ctrl = _ctrl("D")
-    e = CandidateEnergy(device_electric_kwh=1.0, auxiliary_kwh=0.0, pv_kwh=0.0, grid_import_kwh=1.0,
+    e = CandidateEnergy(device_electric_kwh=1.0, requested_electric_kwh=1.0, auxiliary_kwh=0.0, pv_kwh=0.0, grid_import_kwh=1.0,
                         grid_export_kwh=0.0, battery_charge_kwh=0.0, battery_discharge_kwh=0.0, unmet_kwh=0.0,
                         curtailment_kwh=0.0, fuel_kwh=0.0, electricity_co2_kg=0.45, fuel_co2_kg=0.0, cost=0.0,
                         soc_before=0.5, soc_after=0.5, soc_source="observed")
@@ -253,3 +254,64 @@ def test_equal_candidates_do_not_depend_on_their_listing_order():
         u, _ = ctrl.decide(dict(OBS, water_temperature=27.2), _ctx(outdoor=26.0, solar=800.0))
         picks.append(_control_key(u))
     assert picks[0] == picks[1]
+
+
+# ---------------------------------------------------------------------------
+# seq 27 반려: 정전·공급 제한 시 물리 경로와 같은 재정산 (보조부하 우선, 출력 축소, 같은 시작 SOC)
+def _fast():
+    return tuple(replace(e, actuator_tau_seconds=1e-3, dead_time_seconds=0.0, min_on_seconds=0.0,
+                         min_off_seconds=0.0) for e in BASE.equipment)
+
+
+@pytest.mark.parametrize("case", ["full", "partial"])
+def test_outage_settles_like_the_plant_with_fuel_and_electricity(case):
+    if case == "full":   # no PV, no battery, grid down: the diesel heater's burner cannot run
+        energy = EnergyConfig(auxiliary_load_w=50.0)
+        grid = GridPoint(TS, 100.0, 0.45, availability_fraction=0.0)
+    else:                # import capped at 120 W x 0.5 availability, small battery
+        energy = _energy(pv_kwp=0.0, auxiliary_load_w=20.0, grid_import_limit_w=120.0,
+                         battery_capacity_wh=40.0, battery_max_charge_w=16.0, battery_max_discharge_w=16.0)
+        grid = GridPoint(TS, 100.0, 0.45, availability_fraction=0.5)
+    fast = _fast()
+    env = HydroponicEnvironment(replace(BASE, equipment=fast, energy=energy))
+    # partial case: outdoor near the indoor air so the air does not drift inside the
+    # interval (the estimate holds the starting temperature for the COP)
+    weather = _w(solar=0.0, outdoor=-2.0 if case == "full" else 24.0)
+    obs, _ = env.reset(seed=0, weather=weather)
+    control = {"fuel_heater": FULL, "heat_pump_heat": FULL, **PUMPS}
+    soc = obs.values["battery_soc"]
+    e = EnergyEstimator(fast, energy, interval_seconds=900, substep_seconds=BASE.physics_substep_durations_seconds) \
+        .estimate(control, weather=weather, grid=grid, soc=soc,
+                  air_c=obs.values["air_temperature"], water_c=obs.values["water_temperature"])
+    assert soc == obs.values["battery_soc"]                        # the estimate changes no SOC
+    r = env.step(control, weather=weather, grid_point=grid).info["resources"]
+    assert e.fuel_kwh == pytest.approx(r["fuel_kwh"], rel=0.03, abs=1e-9)
+    assert e.fuel_co2_kg == pytest.approx(r["fuel_co2_kg"], rel=0.03, abs=1e-9)
+    assert e.device_electric_kwh == pytest.approx(r["device_load_kwh"], rel=0.03, abs=1e-9)
+    assert e.grid_import_kwh == pytest.approx(r["grid_import_kwh"], rel=0.03, abs=1e-9)
+    assert e.unmet_kwh == pytest.approx(r["unmet_load_kwh"], rel=0.03, abs=1e-9)
+    assert e.unmet_kwh > 0
+    if case == "full":
+        assert e.fuel_kwh == 0.0 and e.fuel_co2_kg == 0.0           # no burner power, no fuel burnt
+        assert e.served_control["fuel_heater"] == 0.0
+        # requested shortfall kept: the commanded load plus the auxiliary load
+        assert e.unmet_kwh == pytest.approx(e.requested_electric_kwh + 50.0 * 0.25 / 1000.0, rel=1e-9)
+    else:
+        assert 0.0 < e.served_control["fuel_heater"] < FULL          # scaled, not all or nothing
+        assert 0.0 < e.fuel_kwh < 3000.0 / EQUIP["fuel_heater"].fuel_efficiency * 0.25 / 1000.0
+
+
+def test_outage_prediction_and_direction_use_the_served_output():
+    """완전 정전에서는 경유 난방기도 보조전력이 없어 못 돈다: 기온 이탈을 '대응함'으로 치지 않는다."""
+    dark = dict(pv_kwp=0.0, battery_capacity_wh=0.0, battery_max_charge_w=0.0, battery_max_discharge_w=0.0)
+    cold = dict(OBS, air_temperature=12.0)
+    ok = _ctrl("C", _energy(**dark))
+    _, info_ok = ok.decide(dict(cold), _ctx(outdoor=-2.0))
+    assert "air" not in info_ok["safety"]["predicted"]["unaddressed"]   # supply available: heating counts
+    out = _ctrl("C", _energy(**dark))
+    obs = dict(cold)
+    _, info = out.decide(obs, _ctx(outdoor=-2.0, grid=_Grid(available=0.0)))
+    assert "air" in info["safety"]["predicted"]["unaddressed"]         # nothing can heat in a full outage
+    assert all(v == 0.0 for v in info["energy"]["served_control"].values())
+    assert info["energy"]["fuel_kwh"] == 0.0 and info["energy"]["unmet_kwh"] > 0
+    assert obs["battery_soc"] == 0.5

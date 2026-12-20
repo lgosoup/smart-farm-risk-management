@@ -556,7 +556,11 @@ class FuzzyOptimizer(Controller):
         x_idle = self.model.predict(obs, idle, clim.outdoor_temp(t), clim.sun(t))["water_temperature"] if plan else None
         scored = []
         for c in candidates:
-            x1 = self.model.predict(obs, c, clim.outdoor_temp(t), clim.sun(t))
+            # the settlement first: in an outage a device runs only at the output the
+            # supply can serve, and that output is what the plant will see
+            settled = self._estimate_energy(c, obs, ctx)
+            run = c if settled is None else {k: settled.served_control.get(k, v) for k, v in c.items()}
+            x1 = self.model.predict(obs, run, clim.outdoor_temp(t), clim.sun(t))
             ev1 = self.crop.evaluate(x1)
             risks = [ev1.risk_score]
             infeasible = bool(self.crop.danger_vars(ev1))
@@ -566,7 +570,7 @@ class FuzzyOptimizer(Controller):
             x = x1
             rollout = [x1]
             for k in range(1, self.horizon):
-                x = self.model.predict(x, c, clim.outdoor_temp(_at(ctx, k)), clim.sun(_at(ctx, k)))
+                x = self.model.predict(x, run, clim.outdoor_temp(_at(ctx, k)), clim.sun(_at(ctx, k)))
                 rollout.append(x)
                 evk = self.crop.evaluate(x)
                 risks.append(evk.risk_score)
@@ -575,11 +579,10 @@ class FuzzyOptimizer(Controller):
             risk = sum(w * r for w, r in zip(weights, risks)) / sum(weights)
             comfort = self._discomfort(ev1)
             kwh = self.facility.energy_wh(c) / 1000.0
-            settled = self._estimate_energy(c, obs, ctx)
             energy_term = (self._energy_term(kwh, t, grid) if settled is None
                            else self._settled_energy_term(settled, grid))
             unmet_term = 0.0 if settled is None else settled.unmet_kwh / self.w.energy_normalizer_kwh
-            res = self.facility.resources(c)
+            res = self.facility.resources(run)
             nutrient = res.get("nutrient_ml", 0.0)
             water = res.get("water_l", 0.0)
             stored = 0.0
@@ -592,12 +595,12 @@ class FuzzyOptimizer(Controller):
                 + self.w.unmet * unmet_term
                 + self.w.resource * (nutrient / self.w.resource_normalizer_ml + water / self.w.water_normalizer_l)
                 + self.w.change * self._change(c)
-                + self.w.over_control * self._over_control(c, x1)
+                + self.w.over_control * self._over_control(run, x1)
                 + self.w.comfort * comfort
                 + (self.w.infeasible_penalty if infeasible else 0.0)
                 - (plan[0] * stored if plan else 0.0)
             )
-            safety_key, safety_detail = self._safety_key(rollout, c, readings, observed, daylight)
+            safety_key, safety_detail = self._safety_key(rollout, run, readings, observed, daylight)
             scored.append((round(violation, 3), J, c, x1, ev1, safety_key, safety_detail, settled))
         # 0) the shared safety criteria come first: a safe candidate wins however
         #    much it costs; if none is safe, the least violating one is taken
@@ -650,6 +653,8 @@ def _energy_info(e: Optional[CandidateEnergy], rated_kwh: float) -> Dict[str, ob
         "source": "estimate: public specification, observed SOC, issued weather and grid",
         "rated_kwh": rated_kwh,
         "device_electric_kwh": e.device_electric_kwh,
+        "requested_electric_kwh": e.requested_electric_kwh,
+        "served_control": dict(e.served_control),
         "grid_import_kwh": e.grid_import_kwh,
         "pv_kwh": e.pv_kwh,
         "battery_charge_kwh": e.battery_charge_kwh,

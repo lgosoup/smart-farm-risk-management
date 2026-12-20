@@ -37,7 +37,8 @@ from hydroponic_env.energy import dispatch_power
 class CandidateEnergy:
     """Estimated settlement of one candidate over one decision interval."""
 
-    device_electric_kwh: float  # electricity the devices draw (COP, fuel auxiliaries)
+    device_electric_kwh: float  # electricity the devices draw once served (COP, fuel auxiliaries)
+    requested_electric_kwh: float  # what the commanded outputs would draw
     auxiliary_kwh: float
     pv_kwh: float
     grid_import_kwh: float  # purchased electricity
@@ -54,6 +55,8 @@ class CandidateEnergy:
     soc_after: float  # estimate only; the observed SOC is not changed
     soc_source: str
     per_device_electric_kwh: Dict[str, float] = field(default_factory=dict)
+    # time-averaged level each device can actually run at (command x service fraction)
+    served_control: Dict[str, float] = field(default_factory=dict)
 
     @property
     def co2_kg(self) -> float:
@@ -89,16 +92,11 @@ class EnergyEstimator:
             return 0.0
         return min(max(float(level), item.min_level), item.max_level) / item.max_level
 
-    def device_power(
-        self, control: Mapping[str, float], *, air_c: float, water_c: float, outdoor_c: float,
-    ) -> Dict[str, Dict[str, float]]:
-        """Per device: electric W, fuel W and fuel CO2 factor at the commanded output.
-
-        Mirrors HydroponicEnvironment._equipment_load_w: a device not in the
-        control stays at its minimum level, as in the plant."""
+    def _power_at(self, fractions: Mapping[str, float], *, air_c: float, water_c: float,
+                  outdoor_c: float) -> Dict[str, Dict[str, float]]:
         out: Dict[str, Dict[str, float]] = {}
         for equipment_id, item in self.equipment.items():
-            fraction = self._fraction(item, control.get(equipment_id, item.min_level))
+            fraction = fractions[equipment_id]
             if item.unit == "min":
                 indoor = water_c if item.thermal_target == "water" else air_c
                 electric = item.electric_power_w(fraction, indoor, outdoor_c)
@@ -110,6 +108,18 @@ class EnergyEstimator:
                                  "fuel_co2_kg_per_kwh": item.fuel_co2_kg_per_kwh_fuel}
         return out
 
+    def command_fractions(self, control: Mapping[str, float]) -> Dict[str, float]:
+        """A device not in the control stays at its minimum level, as in the plant."""
+        return {equipment_id: self._fraction(item, control.get(equipment_id, item.min_level))
+                for equipment_id, item in self.equipment.items()}
+
+    def device_power(
+        self, control: Mapping[str, float], *, air_c: float, water_c: float, outdoor_c: float,
+    ) -> Dict[str, Dict[str, float]]:
+        """Per device: electric W, fuel W and fuel CO2 factor at the commanded output
+        (mirrors HydroponicEnvironment._equipment_load_w)."""
+        return self._power_at(self.command_fractions(control), air_c=air_c, water_c=water_c, outdoor_c=outdoor_c)
+
     def estimate(
         self,
         control: Mapping[str, float],
@@ -120,6 +130,12 @@ class EnergyEstimator:
         air_c: float,
         water_c: float,
     ) -> CandidateEnergy:
+        """Settle one candidate as HydroponicEnvironment.step does, substep by substep:
+        dispatch the commanded load; if the supply cannot serve it, the auxiliary load
+        is served first and every device output is scaled by the same service
+        fraction, then the scaled load is dispatched again from the same starting
+        SOC. Fuel follows the scaled output. Unmet load keeps the requested shortfall
+        (max of the first dispatch's unmet load and the load removed by scaling)."""
         energy = self.energy
         if soc is None or not math.isfinite(float(soc)):
             # no SOC reading: assume nothing can be drawn from the battery
@@ -128,13 +144,31 @@ class EnergyEstimator:
             soc_now = min(energy.battery_max_soc, max(energy.battery_min_soc, float(soc)))
             soc_source = "observed"
         soc_before = soc_now
-        power = self.device_power(control, air_c=air_c, water_c=water_c, outdoor_c=weather.outdoor_temperature_c)
-        load_w = sum(p["electric_w"] for p in power.values())
+        outdoor = weather.outdoor_temperature_c
+        command = self.command_fractions(control)
+        requested = self._power_at(command, air_c=air_c, water_c=water_c, outdoor_c=outdoor)
+        requested_load_w = sum(p["electric_w"] for p in requested.values())
         totals = dict.fromkeys(("pv", "import", "export", "charge", "discharge", "unmet", "curtail",
-                                "elec_co2", "cost"), 0.0)
+                                "elec_co2", "cost", "device", "fuel", "fuel_co2"), 0.0)
+        served_avg = dict.fromkeys(command, 0.0)
+        per_device = dict.fromkeys(command, 0.0)
+
+        def dispatch(load_w, dt, soc_start):
+            return dispatch_power(load_w=load_w, weather=weather, air_temperature_c=air_c, duration_seconds=dt,
+                                  energy=energy, grid=grid, battery_soc=soc_start)
+
         for dt in self.substep_seconds:
-            d = dispatch_power(load_w=load_w, weather=weather, air_temperature_c=air_c, duration_seconds=dt,
-                               energy=energy, grid=grid, battery_soc=soc_now)
+            outputs, power, load_w = command, requested, requested_load_w
+            d = dispatch(load_w, dt, soc_now)
+            requested_unmet_w = d["unmet_load_w"]
+            device_service_w = max(0.0, d["served_load_w"] - energy.auxiliary_load_w)
+            service_fraction = min(1.0, device_service_w / load_w) if load_w > 0 else 1.0
+            if service_fraction < 1.0:
+                outputs = {k: v * service_fraction for k, v in command.items()}
+                power = self._power_at(outputs, air_c=air_c, water_c=water_c, outdoor_c=outdoor)
+                load_w = sum(p["electric_w"] for p in power.values())
+                d = dispatch(load_w, dt, soc_now)
+            unmet_w = max(requested_unmet_w, requested_load_w - load_w)
             soc_now = d["battery_soc"]
             h = dt / 3600.0
             totals["pv"] += d["pv_w"] * h / 1000.0
@@ -142,15 +176,21 @@ class EnergyEstimator:
             totals["export"] += d["grid_export_kwh"]
             totals["charge"] += d["battery_charge_w"] * h / 1000.0
             totals["discharge"] += d["battery_discharge_w"] * h / 1000.0
-            totals["unmet"] += d["unmet_load_w"] * h / 1000.0
+            totals["unmet"] += unmet_w * h / 1000.0
             totals["curtail"] += d["pv_curtailment_w"] * h / 1000.0
             totals["elec_co2"] += d["carbon_kg"]
             totals["cost"] += d["cost"]
+            totals["device"] += load_w * h / 1000.0
+            for k, p in power.items():
+                per_device[k] += p["electric_w"] * h / 1000.0
+                totals["fuel"] += p["fuel_w"] * h / 1000.0
+                totals["fuel_co2"] += p["fuel_w"] * p["fuel_co2_kg_per_kwh"] * h / 1000.0
+                served_avg[k] += outputs[k] * dt / self.interval_seconds
         hours = self.interval_seconds / 3600.0
-        fuel_kwh = sum(p["fuel_w"] for p in power.values()) * hours / 1000.0
-        fuel_co2 = sum(p["fuel_w"] * p["fuel_co2_kg_per_kwh"] for p in power.values()) * hours / 1000.0
+        served_control = {k: served_avg[k] * self.equipment[k].max_level for k in served_avg}
         return CandidateEnergy(
-            device_electric_kwh=load_w * hours / 1000.0,
+            device_electric_kwh=totals["device"],
+            requested_electric_kwh=requested_load_w * hours / 1000.0,
             auxiliary_kwh=energy.auxiliary_load_w * hours / 1000.0,
             pv_kwh=totals["pv"],
             grid_import_kwh=totals["import"],
@@ -159,12 +199,13 @@ class EnergyEstimator:
             battery_discharge_kwh=totals["discharge"],
             unmet_kwh=totals["unmet"],
             curtailment_kwh=totals["curtail"],
-            fuel_kwh=fuel_kwh,
+            fuel_kwh=totals["fuel"],
             electricity_co2_kg=totals["elec_co2"],
-            fuel_co2_kg=fuel_co2,
+            fuel_co2_kg=totals["fuel_co2"],
             cost=totals["cost"],
             soc_before=soc_before,
             soc_after=soc_now,
             soc_source=soc_source,
-            per_device_electric_kwh={k: p["electric_w"] * hours / 1000.0 for k, p in power.items()},
+            per_device_electric_kwh=per_device,
+            served_control=served_control,
         )
