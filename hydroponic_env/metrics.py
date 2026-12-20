@@ -54,7 +54,12 @@ def paired_seed_differences(
     candidate: Sequence[Mapping[str, object]],
     metric: str,
 ) -> dict[int, float]:
-    """Return candidate-minus-baseline differences for matching seeds only."""
+    """Return candidate-minus-baseline differences for matching seeds only.
+    A seed that appears twice on one side is refused (one would silently replace the other)."""
+    for side in (baseline, candidate):
+        seeds = [int(row["seed"]) for row in side]
+        if len(seeds) != len(set(seeds)):
+            raise ValueError("duplicate seed in a paired comparison")
     base_by_seed = {int(row["seed"]): float(row[metric]) for row in baseline if row.get(metric) is not None}
     out = {}
     for row in candidate:

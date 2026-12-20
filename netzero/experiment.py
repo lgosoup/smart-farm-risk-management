@@ -1011,22 +1011,48 @@ def compare_physical(
     return out
 
 
+CONDITION_FIELDS = ("facility", "crop", "climate", "days", "environment", "scenario_id", "grid",
+                    "events", "decision_interval_minutes", "physics_step_minutes")
+
+
+def comparison_condition(result: EpisodeResult) -> tuple:
+    """Everything two runs must share to be compared (all but controller and seed)."""
+    ec = result.episode_config or {}
+    grid = ec.get("grid") or {}
+    events = json.dumps(ec.get("events") or [], sort_keys=True, default=str)
+    return (result.facility, result.crop, result.climate, result.days, result.environment,
+            ec.get("scenario_id"), grid.get("grid_id") if isinstance(grid, Mapping) else None, events,
+            ec.get("decision_interval_minutes"), ec.get("physics_step_minutes"))
+
+
 def aggregate_physical_results(results: Sequence[EpisodeResult]) -> List[Dict[str, object]]:
     metric_names = (
         "in_range_rate", "alert_rate", "danger_hours", "mean_risk", "energy_kwh",
         "grid_import_kwh", "carbon_kg", "co2e_electricity_kg", "co2e_heating_fuel_kg", "co2e_total_kg",
         "cost_krw", "water_in_l", "unmet_load_kwh",
     )
-    groups: Dict[tuple[str, str], List[EpisodeResult]] = {}
+    # runs are compared only under the same condition (facility, crop, climate, days,
+    # scenario, grid, events, step lengths): a controller is paired with the A runs of
+    # its own condition, seed by seed. A repeated (condition, controller, seed) would
+    # silently replace a run in the pairing, so it is refused.
+    groups: Dict[tuple, List[EpisodeResult]] = {}
+    seen: set = set()
     for result in results:
-        groups.setdefault((result.facility, result.controller), []).append(result)
+        condition = comparison_condition(result)
+        key = (condition, result.controller, result.seed)
+        if key in seen:
+            raise ValueError(f"duplicate run for {result.facility}/{result.controller} seed {result.seed} "
+                             "under the same condition")
+        seen.add(key)
+        groups.setdefault((condition, result.controller), []).append(result)
     out = []
-    for (facility, controller), rows in sorted(groups.items()):
+    for (condition, controller), rows in sorted(groups.items(), key=lambda item: (repr(item[0][0]), item[0][1])):
+        facility = condition[0]
         metric_stats = {
             name: summarize_samples([float(row.metrics[name]) for row in rows if row.metrics.get(name) is not None])
             for name in metric_names
         }
-        baseline_rows = groups.get((facility, "A"), [])
+        baseline_rows = groups.get((condition, "A"), [])
         paired = {}
         if controller != "A" and baseline_rows:
             left = [{"seed": row.seed, **row.metrics} for row in baseline_rows]
@@ -1038,6 +1064,7 @@ def aggregate_physical_results(results: Sequence[EpisodeResult]) -> List[Dict[st
             "facility": facility,
             "controller": controller,
             "environment": "hydroponic_physical",
+            "condition": dict(zip(CONDITION_FIELDS, condition)),
             "replicates": len(rows),
             "metrics": metric_stats,
             "fixed_states": rows[0].metrics.get("fixed_states"),
