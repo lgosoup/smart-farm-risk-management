@@ -235,3 +235,42 @@ def test_one_and_five_minute_oxygen_is_exact_at_constant_water_temperature():
             env.step({"aerator": 15.0 if k % 2 else 0.0})
         finals.append(env.state.dissolved_oxygen_mg_l)
     assert finals[0] == pytest.approx(finals[1], rel=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# seq 64 반려: 혼합은 실제 잔량(0 포함)과 같은 구간 원액만, 열적분 하한과 분리
+def _refill_env(volume, stock_l=0.0, refill_l=1.0, **kw):
+    refill = EquipmentConfig("refill", "min", (0.0, 15.0), resource_per_unit={"water_l": refill_l / 15.0},
+                             actuator_tau_seconds=1e-9)
+    equipment = [refill]
+    res_kw = {}
+    if stock_l:
+        equipment.append(EquipmentConfig("doser", "min", (0.0, 15.0), actuator_tau_seconds=1e-9))
+        res_kw["stock_solution_l_per_unit"] = {"doser": stock_l / 15.0}
+    res = ReservoirConfig(capacity_l=100.0, initial_volume_l=volume, evaporation_l_per_hour=0.0,
+                          oxygen_demand_mg_l_per_hour_per_kg_m2=0.0, **res_kw)
+    return _env(reservoir=res, equipment=tuple(equipment), water_air_ua_w_k=0.0, initial_water_temperature_c=30.0,
+                water_source=WaterSourceConfig(temperature_c=10.0), physics_step_minutes=15, **kw)
+
+
+def test_small_refill_into_an_empty_tank_takes_the_supply_temperature():
+    env = _refill_env(0.0)
+    env.step({"refill": 15.0})
+    assert env.state.reservoir_volume_l == pytest.approx(1.0, rel=0.01)
+    assert env.state.water_temperature_c == pytest.approx(10.0, abs=1e-9)   # 하한(1 L)의 가상 물을 섞지 않음
+
+
+def test_refill_mixes_with_the_stock_solution_of_the_same_substep():
+    env = _refill_env(0.0, stock_l=1.0)
+    env.step({"refill": 15.0, "doser": 15.0})
+    # 원액 1 L(탱크 온도 30 °C) + 급수 1 L(10 °C)
+    assert env.state.water_temperature_c == pytest.approx(20.0, abs=1e-6)
+    env = _refill_env(3.0, stock_l=1.0)
+    env.step({"refill": 15.0, "doser": 15.0})
+    assert env.state.water_temperature_c == pytest.approx((4.0 * 30.0 + 1.0 * 10.0) / 5.0, abs=1e-6)
+
+
+def test_calibrated_capacity_is_the_mass_the_refill_mixes_with():
+    env = _refill_env(0.0, thermal_capacity_water_j_k=4186.0 * 3.0)
+    env.step({"refill": 15.0})
+    assert env.state.water_temperature_c == pytest.approx((3.0 * 30.0 + 1.0 * 10.0) / 4.0, abs=1e-6)

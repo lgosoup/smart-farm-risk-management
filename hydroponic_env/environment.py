@@ -418,15 +418,6 @@ class HydroponicEnvironment:
                 water_in_l = min(water_in_l, max_source_l * hours)
             source_in_l = 0.0
             net_water_addition = water_in_l + source_in_l
-            supply_temperature = self.config.water_source.temperature_c
-            if supply_temperature is not None and water_in_l > 0:
-                # refill water mixes with the tank: energy-weighted mean temperature
-                # (stock solution is taken at the tank temperature: no basis for another)
-                c_tank = self.config.water_heat_capacity_j_k(old_volume)
-                c_in = self.config.WATER_HEAT_CAPACITY_J_LK * water_in_l
-                mixing_j = c_in * (supply_temperature - state.water_temperature_c)
-                state.water_temperature_c += mixing_j / (c_tank + c_in)
-                self._heat_balance["refill_mixing_j"] += mixing_j
 
             ion_additions: Dict[str, float] = {}
             source_ions = dict(self.config.reservoir.source_ions_g_per_l)
@@ -439,6 +430,22 @@ class HydroponicEnvironment:
                 net_water_addition += stock_l
                 for ion, dose_per_unit in self.config.reservoir.ion_dose_g_per_unit.get(equipment_id, {}).items():
                     ion_additions[ion] = ion_additions.get(ion, 0.0) + dose_per_unit * action_units
+            supply_temperature = self.config.water_source.temperature_c
+            if supply_temperature is not None and water_in_l > 0:
+                # refill water mixes with what is really there: the water left in the tank
+                # (0 included) plus the stock solution of the same substep, both at the
+                # tank temperature (no basis for another stock temperature). The heat-
+                # capacity floor is only for the heat integration, not mixing. A calibrated
+                # thermal_capacity_water_j_k (tank and piping) is the mass the refill mixes with.
+                c_lk = self.config.WATER_HEAT_CAPACITY_J_LK
+                stock_total_l = net_water_addition - water_in_l - source_in_l
+                c_tank = (self.config.thermal_capacity_water_j_k
+                          if self.config.thermal_capacity_water_j_k is not None
+                          else c_lk * (max(0.0, old_volume) + stock_total_l))
+                c_in = c_lk * water_in_l
+                mixing_j = c_in * (supply_temperature - state.water_temperature_c)
+                state.water_temperature_c += mixing_j / (c_tank + c_in)
+                self._heat_balance["refill_mixing_j"] += mixing_j
 
             # Water leaves two ways. Vapour-like losses (evaporation, transpiration,
             # crop water uptake) take pure water and leave ions behind; liquid losses
