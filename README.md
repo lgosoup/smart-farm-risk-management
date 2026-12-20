@@ -345,7 +345,13 @@ commit (`base_commit`, with a flag for uncommitted changes). `netzero.batch`
 writes the same as CSV columns, plus `run_key` and `shared_scenarios`: S1 and
 S2 rows on the normal grid repeat the same runs, so do not add their savings
 together. See `docs/평가_조건과_인계.md` for the base commits, what changed in
-the KPIs and what to re-run.
+the KPIs and what to re-run. Section 9 there hands over the model-integration
+reviews 11–19 (approved up to commit 68cad62): each problem with its code,
+tests and open limits, the result fields whose meaning changed, and the
+experiments that were not run here (water-temperature re-measurement, long-run
+stability, the S1–S3 performance evaluation). Results made before 68cad62 do
+not include these changes; none of the 11–19 steps measured savings or safety
+performance.
 
 #### Configurable safety policy
 
