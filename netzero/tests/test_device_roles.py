@@ -278,3 +278,90 @@ def test_air_heat_pump_acts_on_air_and_reaches_water_by_transfer():
     air_c, water_c = _state_after({"heat_pump_cool": 15.0}, outdoor=32.0)
     assert air_c - air1 < 0 and water_c - water1 < 0
     assert abs(air_c - air1) > abs(water_c - water1)
+
+# ---------------------------------------------------------------------------
+# seq 9 반려: hold·기본값·고장 출력을 반영한 실행 직전 조합 검증
+def _physical_env():
+    netzero = NetZeroAdapter(load_facility("evaluation_greenhouse"), decision_interval_minutes=15)
+    env = HydroponicEnvironmentContractAdapter(netzero)
+    weather = WeatherPoint(outdoor_temperature_c=5.0, solar_w_m2=0.0, timestamp=T0)
+    env.reset(seed=0, decision_id="g:step-0", timestamp=T0, weather=weather)
+    return netzero, env, weather
+
+
+def _hold_decision(context, levels, holds=()):
+    commands = {k: DeviceCommand(k, "set", float(v), context.capabilities.devices[k].unit) for k, v in levels.items()}
+    for k in holds:
+        commands[k] = DeviceCommand(k, "hold", None, None)
+    return ControllerDecision(context.decision_id, context.timestamp, 900, commands)
+
+
+def _physical_step(netzero, env, weather, step, levels, holds=()):
+    ts = f"2026-01-01T00:{15 * step:02d}:00Z"
+    ctx = _context(netzero.facility, env.capabilities)
+    ctx = replace(ctx, decision_id=f"g:step-{step}", timestamp=ts,
+                  observation=replace(ctx.observation, decision_id=f"g:step-{step}", timestamp=ts),
+                  forecasts=ForecastBundle(ForecastPoint(ts, ts, ctx.forecasts.current.signals, "current_scenario_input", "test"), ()))
+    decision = _hold_decision(ctx, levels, holds)
+    assert validate_decision(decision, ctx).accepted          # 보낸 결정만 보면 통과한다
+    return env.step(decision, ctx, weather=replace(weather, timestamp=ts), grid_point=GridPoint(ts, 100.0, 0.4))
+
+
+def test_physical_rejects_held_heating_plus_new_cooling():
+    netzero, env, weather = _physical_env()
+    _physical_step(netzero, env, weather, 0, {"heat_pump_heat": 15})
+    with pytest.raises(ContractValidationError, match="after resolving hold"):
+        _physical_step(netzero, env, weather, 1, {"heat_pump_cool": 15}, holds=("heat_pump_heat",))
+    assert env.last_commands["heat_pump_heat"] == 15.0         # 거부되면 step이 실행되지 않는다
+    assert env.last_commands["heat_pump_cool"] == 0.0
+
+
+def test_physical_allows_hold_of_a_device_that_was_off():
+    netzero, env, weather = _physical_env()
+    _physical_step(netzero, env, weather, 0, {"heat_pump_heat": 0})
+    t = _physical_step(netzero, env, weather, 1, {"heat_pump_cool": 15}, holds=("heat_pump_heat",))
+    assert t.applied_commands["heat_pump_heat"] == 0.0 and t.applied_commands["heat_pump_cool"] == 15.0
+
+
+def test_failed_running_device_is_zero_before_combination_check():
+    netzero, env, weather = _physical_env()
+    _physical_step(netzero, env, weather, 0, {"heat_pump_heat": 15})
+    netzero.environment.remove_device("heat_pump_heat")
+    env.refresh_capabilities()
+    # 고장 난 난방은 명령에서 빠진다. 이전 값 15가 살아 있으면 냉방과 충돌로 거부됐을 것이다
+    t = _physical_step(netzero, env, weather, 1, {"heat_pump_cool": 15})
+    assert t.applied_commands["heat_pump_heat"] == 0.0
+    assert env.last_commands["heat_pump_heat"] == 0.0
+    # 명령은 0이다. 실제 출력은 액추에이터 시상수(60 s)로 잠깐 줄어들 뿐 가동 수준이 아니다
+    assert t.native_result.info["action"]["actual_average_output"]["heat_pump_heat"] < 0.01
+
+
+def test_legacy_virtual_farm_rejects_held_heating_plus_new_cooling():
+    from hydroponic_env.controller_adapters import VirtualFarmContractAdapter
+    from netzero.facility import simulator_truth
+    from netzero.simulator import VirtualFarm, load_climate
+
+    facility = load_facility("evaluation_greenhouse")
+    farm = VirtualFarm(facility, simulator_truth("evaluation_greenhouse"), load_climate("summer_south", seed=0), seed=0)
+    env = VirtualFarmContractAdapter(farm, facility, decision_interval_seconds=3600)
+    env.reset(decision_id="v:step-0", timestamp=T0)
+
+    def ctx_at(step):
+        ts = f"2026-01-01T{step:02d}:00:00Z"
+        base = _context(facility, env.capabilities)
+        signal = base.forecasts.current.signals
+        return replace(base, decision_id=f"v:step-{step}", timestamp=ts, decision_interval_seconds=3600,
+                       observation=replace(base.observation, decision_id=f"v:step-{step}", timestamp=ts),
+                       forecasts=ForecastBundle(ForecastPoint(ts, ts, signal, "current_scenario_input", "test"), ()))
+
+    def decision(ctx, levels, holds=()):
+        d = _hold_decision(ctx, levels, holds)
+        return replace(d, valid_for_seconds=3600)
+
+    c0 = ctx_at(0)
+    env.step(decision(c0, {"heat_pump_heat": 60}), c0)
+    c1 = ctx_at(1)
+    d1 = decision(c1, {"heat_pump_cool": 60}, holds=("heat_pump_heat",))
+    assert validate_decision(d1, c1).accepted
+    with pytest.raises(ContractValidationError, match="after resolving hold"):
+        env.step(d1, c1)

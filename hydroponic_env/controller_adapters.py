@@ -32,6 +32,7 @@ from .contract import (
     ObservationFrame,
     SignalObservation,
     TransitionFeedback,
+    exclusive_group_conflicts,
     validate_decision,
 )
 from .observations import Observation, StepResult
@@ -409,14 +410,9 @@ class VirtualFarmContractAdapter:
         validation = validate_decision(decision, context)
         if not validation.accepted:
             raise ContractValidationError("legacy action rejected: " + "; ".join(i.message for i in validation.issues if i.severity == "error"))
-        applied = dict(self.last_commands)
-        for device_id, command in validation.commands.items():
-            if command.mode == "set":
-                value, native_unit = _to_native_unit(command.value, command.unit)
-                device = self.facility.device(device_id)
-                if native_unit != device.unit:
-                    raise ContractValidationError(f"cannot convert {command.unit} to legacy unit {device.unit}")
-                applied[device_id] = value
+        applied = resolve_final_commands(
+            self.last_commands, validation, context.capabilities, self.facility, "legacy"
+        )
         native = self.farm.step(applied)
         self.last_commands = dict(applied)
         next_timestamp = _plus_seconds(context.timestamp, context.decision_interval_seconds)
@@ -494,14 +490,9 @@ class HydroponicEnvironmentContractAdapter:
         validation = validate_decision(decision, context)
         if not validation.accepted:
             raise ContractValidationError("physical action rejected: " + "; ".join(i.message for i in validation.issues if i.severity == "error"))
-        control = dict(self.last_commands)
-        for device_id, command in validation.commands.items():
-            if command.mode == "set":
-                value, native_unit = _to_native_unit(command.value, command.unit)
-                device = self.facility.device(device_id)
-                if native_unit != device.unit:
-                    raise ContractValidationError(f"cannot convert {command.unit} to physical unit {device.unit}")
-                control[device_id] = value
+        control = resolve_final_commands(
+            self.last_commands, validation, context.capabilities, self.facility, "physical"
+        )
         if validation.battery is not None:
             control["battery_charge_w"] = validation.battery.charge_w
             control["battery_discharge_w"] = validation.battery.discharge_w
@@ -543,6 +534,47 @@ class HydroponicEnvironmentContractAdapter:
             },
         )
         return AdaptedTransition(feedback, native, validation, control)
+
+
+def resolve_final_commands(
+    last_commands: Mapping[str, float],
+    validation: ActionValidationResult,
+    capabilities: CapabilitySet,
+    facility: Facility,
+    label: str,
+) -> Dict[str, float]:
+    """The device levels that will actually run this interval, checked before the step.
+
+    validate_decision checks the decision as sent. What runs also depends on
+    the previous levels: a "hold" keeps the last value, an omitted unavailable
+    device keeps nothing. This resolves the final combination (previous levels,
+    hold, set values and safe defaults from validation, failed devices at 0)
+    and rejects it if an exclusive group would run two devices, so a held
+    heater plus a new cooling command cannot slip through.
+    """
+    control = dict(last_commands)
+    for device_id, capability in capabilities.devices.items():
+        if not capability.available:
+            control[device_id] = 0.0  # a failed device delivers nothing, whatever ran before
+    for device_id, command in validation.commands.items():
+        if command.mode != "set":
+            continue  # hold: previous level stays (from last_commands)
+        value, native_unit = _to_native_unit(command.value, command.unit)
+        device = facility.device(device_id)
+        if native_unit != device.unit:
+            raise ContractValidationError(f"cannot convert {command.unit} to {label} unit {device.unit}")
+        control[device_id] = value
+    final = {
+        device_id: DeviceCommand(device_id, "set", float(control[device_id]), capability.unit)
+        for device_id, capability in capabilities.devices.items()
+        if device_id in control
+    }
+    conflicts = exclusive_group_conflicts(final, capabilities)
+    if conflicts:
+        raise ContractValidationError(
+            f"{label} action rejected after resolving hold/defaults: " + "; ".join(sorted({i.message for i in conflicts}))
+        )
+    return control
 
 
 def _plus_seconds(timestamp: str, seconds: int) -> str:
