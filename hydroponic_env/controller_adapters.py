@@ -139,35 +139,80 @@ def legacy_observation_values(frame: ObservationFrame) -> "LegacyObservationView
     return LegacyObservationView(frame)
 
 
+def _source_tags(source: str) -> Dict[str, str]:
+    return dict(part.split("=", 1) for part in str(source).split(";")[1:] if "=" in part)
+
+
+def ec25_signal(frame: ObservationFrame) -> Optional[SignalObservation]:
+    """EC at 25 degC for the controller (step 14), or None when no conversion applies.
+
+    A raw EC reading tagged ec_basis=solution_temperature is converted with the
+    observed water temperature and the public coefficient alpha:
+        EC25 = EC_raw / (1 + alpha * (T_observed - 25)).
+    A reading tagged ec_basis=ec25 (the sensor compensates) or without a tag (legacy
+    VirtualFarm, already on the model basis) is used as is: never converted twice.
+    With no valid water temperature the result is marked invalid, not assumed."""
+    raw = frame.signals.get("EC")
+    if raw is None:
+        return None
+    tags = _source_tags(raw.source)
+    if tags.get("ec_basis") != "solution_temperature":
+        return None
+    alpha = float(tags.get("ec_alpha", "0") or 0.0)
+    temp = frame.signals.get("water_temperature")
+    temp_value = temp.value if temp is not None else None
+    factor = 1.0 + alpha * ((temp_value if temp_value is not None else 25.0) - 25.0)
+    valid = bool(raw.valid and (alpha == 0.0 or (temp is not None and temp.valid and temp_value is not None))
+                 and factor > 0)
+    value = raw.value / factor if raw.value is not None and factor > 0 else None
+    return SignalObservation(
+        value=value,
+        unit=raw.unit,
+        valid=valid,
+        age_seconds=max(raw.age_seconds, temp.age_seconds if temp is not None and alpha else 0.0),
+        uncertainty=(raw.uncertainty / factor if raw.uncertainty is not None and factor > 0 else raw.uncertainty),
+        source=f"derived:EC25 from {raw.source} and water_temperature",
+    )
+
+
 class LegacyObservationView(Mapping[str, float]):
-    """Mapping-compatible values with validity metadata retained as attributes."""
+    """Mapping-compatible values with validity metadata retained as attributes.
+
+    "EC" is EC25 (converted from a raw solution-temperature reading when needed)
+    and "EC_raw" keeps the raw sensor value."""
 
     def __init__(self, frame: ObservationFrame):
         self.frame = frame
+        signals = dict(frame.signals)
+        ec25 = ec25_signal(frame)
+        if ec25 is not None:
+            signals["EC_raw"] = frame.signals["EC"]
+            signals["EC"] = ec25
+        self._signals = signals
 
     @property
     def valid_mask(self) -> Dict[str, bool]:
-        return {key: signal.valid for key, signal in self.frame.signals.items()}
+        return {key: signal.valid for key, signal in self._signals.items()}
 
     @property
     def age_seconds(self) -> Dict[str, float]:
-        return {key: signal.age_seconds for key, signal in self.frame.signals.items()}
+        return {key: signal.age_seconds for key, signal in self._signals.items()}
 
     @property
     def uncertainty(self) -> Dict[str, Optional[float]]:
-        return {key: signal.uncertainty for key, signal in self.frame.signals.items()}
+        return {key: signal.uncertainty for key, signal in self._signals.items()}
 
     def __getitem__(self, key: str) -> float:
-        signal = self.frame.signals[key]
+        signal = self._signals[key]
         if signal.value is None:
             raise KeyError(key)
         return signal.value
 
     def __iter__(self) -> Iterator[str]:
-        return iter(key for key, signal in self.frame.signals.items() if signal.value is not None)
+        return iter(key for key, signal in self._signals.items() if signal.value is not None)
 
     def __len__(self) -> int:
-        return sum(signal.value is not None for signal in self.frame.signals.values())
+        return sum(signal.value is not None for signal in self._signals.values())
 
 
 def _forecast_signals(weather: WeatherPoint, grid: Optional[GridPoint]) -> Dict[str, SignalObservation]:

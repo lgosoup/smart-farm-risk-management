@@ -568,6 +568,7 @@ class HydroponicEnvironment:
                 "values": dict(observation.values),
                 "valid_mask": dict(observation.valid_mask),
                 "age_seconds": dict(observation.age_seconds),
+                "source": dict(observation.source),
             },
             **copy.deepcopy(info),
         })
@@ -824,7 +825,9 @@ class HydroponicEnvironment:
             "VPD": max(0.0, sat_canopy - vapor_pressure),
             "DO": state.dissolved_oxygen_mg_l,
             "pH": state.ph,
-            "EC": max(0.0, state.ec25_mS_cm * ec_temp_factor),
+            # raw sensor at the solution temperature, or EC25 if the sensor compensates itself
+            "EC": max(0.0, state.ec25_mS_cm * (
+                1.0 if self.config.sensor_ec_basis == "ec25" else ec_temp_factor)),
             "DLI": state.daily_dli_mol_m2,
             "battery_soc": state.battery_soc,
             "battery_temperature": state.battery_temperature_c,
@@ -881,6 +884,11 @@ class HydroponicEnvironment:
                 or (name == "EC" and not self.config.reservoir.ion_ec_factor_mS_cm_per_g_l)
                 else "simulated_sensor"
             )
+        if "EC" in source:
+            # the basis and the public coefficient travel with the reading, so the
+            # controller side can convert to EC25 with its own water-temperature reading
+            source["EC"] += (f";ec_basis={self.config.sensor_ec_basis}"
+                             f";ec_alpha={self.config.reservoir.ec_temperature_coefficient_per_c}")
         return Observation(values, valid, ages, uncertainty, source)
 
     def _require_state(self) -> PhysicalState:

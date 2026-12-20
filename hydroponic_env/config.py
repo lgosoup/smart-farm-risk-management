@@ -448,11 +448,17 @@ class EnvironmentConfig:
     sensor_bias_relative_sd: Mapping[str, float] = field(default_factory=dict)
     sensor_drift_per_day: Mapping[str, float] = field(default_factory=dict)
     sensor_drift_relative_per_day: Mapping[str, float] = field(default_factory=dict)
+    # what the EC sensor reports (step 14): "solution_temperature" = conductivity at the
+    # water temperature (uncompensated); "ec25" = the sensor already compensates to 25 degC
+    # with the public coefficient (reservoir.ec_temperature_coefficient_per_c)
+    sensor_ec_basis: str = "solution_temperature"
     default_weather: WeatherPoint = field(default_factory=WeatherPoint)
     max_episode_steps: Optional[int] = None
     parameters: Mapping[str, ParameterValue] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if self.sensor_ec_basis not in ("solution_temperature", "ec25"):
+            raise ValueError("sensor_ec_basis must be 'solution_temperature' or 'ec25'")
         if not self.facility_id:
             raise ValueError("facility_id is required")
         if self.flow_reference_l_min is not None and (

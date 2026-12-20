@@ -134,6 +134,8 @@ def advance_rootzone_crop(
         )
         state.ec25_mS_cm = max(0.0, ec25)
     ec_temp_factor = 1.0 + config.reservoir.ec_temperature_coefficient_per_c * (state.water_temperature_c - 25.0)
+    # despite the name, this is the conductivity at the solution temperature (what an
+    # uncompensated sensor reads); EC25 is state.ec25_mS_cm
     ec_temp_compensated = max(0.0, state.ec25_mS_cm * ec_temp_factor)
 
     buffer = config.reservoir.ph_buffer_capacity_meq_l_per_ph
@@ -157,7 +159,8 @@ def advance_rootzone_crop(
         "RH": relative_humidity_pct(state.air_temperature_c, state.air_humidity_ratio_kg_kg, pressure),
         "VPD": vpd,
         "DO": state.dissolved_oxygen_mg_l,
-        "EC": ec_temp_compensated,
+        # crop EC ranges are EC25 (the basis of the evaluation and the controller input)
+        "EC": state.ec25_mS_cm,
         "pH": state.ph,
     }
     # light of this substep belongs to the local day it starts in; the environment
