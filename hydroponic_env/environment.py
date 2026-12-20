@@ -95,6 +95,8 @@ class HydroponicEnvironment:
                 if "flow_l_min" in item.effects_per_hour_at_full_output and item.available:
                     self.state.actuator_output[item.equipment_id] = item.min_level / item.max_level
             self.state.flow_ratio = self._flow_ratio(self.config.equipment, self.state.actuator_output)
+        if self.state.pump_protected:
+            self.state.flow_ratio = 0.0  # tank already at or below the cutoff: nothing circulates
         observation = self._observe(weather or self.config.default_weather)
         return observation, {"seed": seed, "facility_id": self.config.facility_id}
 
@@ -223,16 +225,13 @@ class HydroponicEnvironment:
         power_residual_max_w = 0.0
         for step_duration in substep_durations:
             dt_seconds = float(step_duration)
-            outputs = self._advance_actuators(equipment, dt_seconds)
-            if self._update_pump_protection():
-                # dry-run protection: pumps deliver nothing and draw no power this substep
-                for pump_id in pump_ids:
-                    outputs[pump_id] = 0.0
-                    state.actuator_output[pump_id] = 0.0
-                    state.actuator_on_seconds[pump_id] = 0.0
-                    state.actuator_off_seconds[pump_id] += dt_seconds
+            # dry-run protection: pumps deliver nothing and draw no power this substep;
+            # the actuator timers then count the substep once, as off
+            forced_off = set(pump_ids) if self._update_pump_protection() else set()
+            if forced_off:
                 protected_seconds += dt_seconds
                 protection_volume_l = state.reservoir_volume_l
+            outputs = self._advance_actuators(equipment, dt_seconds, forced_off)
             load_w = self._equipment_load_w(outputs, equipment, interval_seconds, active_weather)
             requested_load_w = load_w
             soc_before = state.battery_soc
@@ -405,6 +404,12 @@ class HydroponicEnvironment:
             resource_deltas["overflow_l"] = overflow_l
 
             self._advance_physics(active_weather, outputs, equipment, dt_seconds)
+            # sync protection with the volume this substep left behind, so the state at
+            # the end of the interval is right; the substep's delivered output stays as is
+            if self._update_pump_protection():
+                for pump_id in pump_ids:
+                    state.actuator_output[pump_id] = 0.0
+                protection_volume_l = state.reservoir_volume_l
             if state.pump_protected or state.reservoir_volume_l <= 0.0:
                 state.flow_ratio = 0.0  # nothing to circulate
             rootzone_info = advance_rootzone_crop(
@@ -449,10 +454,8 @@ class HydroponicEnvironment:
                     "devices": list(pump_ids),
                     "protected_seconds": protected_seconds,
                     "active_at_end": state.pump_protected,
-                    "reason": None if protected_seconds == 0 else (
-                        f"저수위 보호: 잔량 {protection_volume_l:.2f} L <= 차단 {self.config.reservoir.pump_cutoff_l:.2f} L, "
-                        f"{self.config.reservoir.pump_restart_l:.2f} L 초과 시 재가동"
-                    ),
+                    "reason": self._pump_protection_reason(protection_volume_l)
+                    if (protected_seconds > 0 or state.pump_protected) else None,
                 },
                 "ion_balance_residual_g": ion_residuals,
                 "unknown_action_ids": unknown,
@@ -508,6 +511,14 @@ class HydroponicEnvironment:
             if {"flow_l_min", "flow_delta_per_hour"} & set(item.effects_per_hour_at_full_output)
         )
 
+    def _pump_protection_reason(self, volume_l: Optional[float]) -> str:
+        reservoir = self.config.reservoir
+        volume = self._require_state().reservoir_volume_l if volume_l is None else volume_l
+        cutoff, restart = reservoir.pump_cutoff_l, reservoir.pump_restart_l
+        if volume <= cutoff:
+            return f"저수위 보호: 잔량 {volume:.2f} L ≤ 차단 {cutoff:.2f} L, {restart:.2f} L 초과 시 재가동"
+        return f"저수위 보호 유지: 잔량 {volume:.2f} L, 재가동 {restart:.2f} L 초과 전"
+
     def _update_pump_protection(self) -> bool:
         state = self._require_state()
         reservoir = self.config.reservoir
@@ -541,10 +552,19 @@ class HydroponicEnvironment:
                 load_w += item.energy_wh_per_unit * item.max_level * output * 3600.0 / interval_seconds
         return load_w
 
-    def _advance_actuators(self, equipment: Mapping[str, EquipmentConfig], dt_seconds: float) -> Dict[str, float]:
+    def _advance_actuators(
+        self, equipment: Mapping[str, EquipmentConfig], dt_seconds: float, forced_off=frozenset()
+    ) -> Dict[str, float]:
         state = self._require_state()
         outputs = {}
         for equipment_id, item in equipment.items():
+            if equipment_id in forced_off:
+                # protection cuts the device at once; timers count this substep as off
+                state.actuator_output[equipment_id] = 0.0
+                state.actuator_off_seconds[equipment_id] += dt_seconds
+                state.actuator_on_seconds[equipment_id] = 0.0
+                outputs[equipment_id] = 0.0
+                continue
             command = self._command_fraction[equipment_id]
             if command != self._pending_fraction[equipment_id]:
                 self._pending_fraction[equipment_id] = command
@@ -555,6 +575,10 @@ class HydroponicEnvironment:
                 self._pending_seconds[equipment_id] = max(0.0, self._pending_seconds[equipment_id] - dt_seconds)
             target = self._delayed_fraction[equipment_id] if item.available else 0.0
             current = state.actuator_output[equipment_id]
+            if current < 0.5 <= target and state.actuator_off_seconds[equipment_id] < item.min_off_seconds:
+                # a restart inside the interval (e.g. after pump protection) still waits
+                # for min_off; at a decision boundary the same rule is applied in step()
+                target = 0.0
             result = target + (current - target) * math.exp(-dt_seconds / item.actuator_tau_seconds)
             if item.actuator_ramp_per_second is not None:
                 max_delta = item.actuator_ramp_per_second * dt_seconds

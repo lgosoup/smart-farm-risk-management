@@ -263,3 +263,62 @@ def test_humidity_rises_after_fan_stops():
     assert 0.0 < r.info["action"]["actual_average_output"]["fan"] < 0.01
     assert env.state.air_humidity_ratio_kg_kg > w_before
     assert abs(r.info["diagnostics"]["vapor_balance_residual_kg"]) < 1e-9
+
+
+# ---------------------------------------------------------------------------
+# seq 13 반려: 펌프 보호 경계
+def _pump_env(initial_l, pump=PUMP, leak=4.0):
+    return _env(crop=None, equipment=(pump, REFILL), flow_reference_l_min=10.0,
+                reservoir=ReservoirConfig(capacity_l=40.0, initial_volume_l=initial_l, leak_l_per_hour=leak))
+
+
+def test_reset_below_cutoff_starts_protected_with_no_flow():
+    env = _pump_env(1.0)
+    assert env.state.pump_protected
+    assert env.state.flow_ratio == 0.0 and env.state.actuator_output["pump"] == 0.0
+
+
+def test_crossing_cutoff_in_last_substep_is_synced_at_step_end():
+    env = _pump_env(2.9)                      # 0.333 L per 5-min substep: 2.9 -> 2.57 -> 2.23 -> 1.90
+    r = env.step({"pump": 15.0})
+    diag = r.info["diagnostics"]["pump_protection"]
+    assert env.state.reservoir_volume_l == pytest.approx(1.9, abs=1e-9)
+    assert diag["protected_seconds"] == 0.0           # every substep started above the cutoff
+    assert r.info["action"]["actual_average_output"]["pump"] > 0.9   # the interval really ran
+    assert diag["active_at_end"] and env.state.pump_protected
+    assert env.state.flow_ratio == 0.0 and env.state.actuator_output["pump"] == 0.0
+    assert "≤ 차단" in diag["reason"]
+
+
+def test_protected_timers_count_each_substep_once():
+    env = _pump_env(1.0, leak=0.0)
+    off0 = env.state.actuator_off_seconds["pump"]
+    env.step({"pump": 15.0})
+    assert env.state.actuator_off_seconds["pump"] == pytest.approx(off0 + 900.0)
+    assert env.state.actuator_on_seconds["pump"] == 0.0
+
+
+def test_restart_after_protection_respects_min_off():
+    pump = replace(PUMP, min_off_seconds=1800.0)
+    env = _pump_env(2.2, pump=pump)
+    r = env.step({"pump": 15.0})              # runs substep 1 (2.2 -> 1.87 L), protected for substeps 2-3
+    assert env.state.pump_protected
+    assert env.state.actuator_off_seconds["pump"] == pytest.approx(600.0)
+    r = env.step({"pump": 15.0, "refill": 20.0})   # refilled in substep 1, released, but min_off not met
+    assert not env.state.pump_protected
+    assert r.info["action"]["actual_average_output"]["pump"] == 0.0
+    r = env.step({"pump": 15.0})              # off 1500 s at the decision: still held off
+    assert r.info["action"]["actual_average_output"]["pump"] == 0.0
+    assert env.state.actuator_off_seconds["pump"] >= 1800.0
+    r = env.step({"pump": 15.0})
+    assert r.info["action"]["actual_average_output"]["pump"] > 0.9
+
+
+def test_reason_between_cutoff_and_restart_says_held():
+    env = _pump_env(1.0, leak=0.0)
+    r = env.step({"pump": 15.0, "refill": 2.5})    # 1 L + 2.5 L = 3.5 L: above cutoff 2 L, not above restart 4 L
+    diag = r.info["diagnostics"]["pump_protection"]
+    v = env.state.reservoir_volume_l
+    assert env.config.reservoir.pump_cutoff_l < v <= env.config.reservoir.pump_restart_l
+    assert env.state.pump_protected
+    assert diag["reason"].startswith("저수위 보호 유지") and "≤" not in diag["reason"]
