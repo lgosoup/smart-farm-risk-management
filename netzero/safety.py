@@ -70,8 +70,19 @@ class Safety:
         self.failures = set()
         self.wet = self.good = self.today = self.hours = 0
         self.day_hours = 0  # hours of the local day not closed yet
+        # which criteria have a danger line (an undefined line is not "no danger")
+        self.danger_lines = sorted(
+            ("humidity" if k == "humidity_ge" else "wet" if k == "wet_hours_ge" else k)
+            for k in self.limits)
+        self.danger_lines_missing = sorted(k for k in self.bounds if k not in self.limits
+                                           and not (k == "humidity" and "humidity_ge" in self.limits))
+        self.diag = defaultdict(float)  # diagnostics without a numeric criterion
 
     def record(self, name, value, hours):
+        if value is None or not math.isfinite(float(value)):
+            # no value: unknown, neither inside nor outside the bounds
+            self.stats[name + "_missing_h"] += hours
+            return False
         delta = deviation(value, self.bounds[name])
         self.stats[name + "_hours"] += hours
         self.stats[name + "_outside_h"] += hours if delta else 0
@@ -95,13 +106,15 @@ class Safety:
             == 0
         )
         self.wet = self.wet + hours if wet else 0
-        if self.limits:
-            if self.criteria.is_danger("humidity", rh):
-                self.active.add("humidity")
-                self.failures.add("humidity")
-            if self.wet >= self.limits["wet_hours_ge"]:
-                self.active.add("wet")
-                self.failures.add("wet")
+        # diagnostics kept for every crop; they fail the run only where a line exists
+        self.diag["leaf_wet_longest_h"] = max(self.diag["leaf_wet_longest_h"], self.wet)
+        self.diag["humidity_max_pct"] = max(self.diag["humidity_max_pct"], rh)
+        if "humidity_ge" in self.limits and self.criteria.is_danger("humidity", rh):
+            self.active.add("humidity")
+            self.failures.add("humidity")
+        if "wet_hours_ge" in self.limits and self.wet >= float(self.limits["wet_hours_ge"]):
+            self.active.add("wet")
+            self.failures.add("wet")
         air = "air_day" if daylight else "air_night"
         self.run["air_night" if daylight else "air_day"] = 0
         readings = dict(values, humidity=rh, do=state.dissolved_oxygen_mg_l)
@@ -156,15 +169,22 @@ class Safety:
                 failures.add("essential_unmet")
         elif unmet > 1e-9:
             failures.add("unmet_load")
+        lines = bool(self.danger_lines)
         return dict(
             self.stats,
+            **{"diag_" + k: v for k, v in self.diag.items()},
             numeric_in_range_rate=good / self.hours,
+            danger_lines="|".join(self.danger_lines),
+            danger_lines_missing="|".join(self.danger_lines_missing),
+            # None = no danger line defined for this crop (not "no danger")
+            danger_evaluated=lines,
+            safety_scope="ranges and danger lines" if lines else "ranges only: no danger lines defined",
             dli_unjudged_days=unjudged,
             minimum_rate=policy.minimum_rate,
             allowed_danger_h=policy.allowed_danger_h,
             unmet_scope=policy.unmet_scope,
             essential_unmet_kwh=essential,
-            crop_danger_h=danger,
+            crop_danger_h=danger if lines else None,
             crop_hazards="|".join(sorted(self.failures)),
             safety_pass=not failures,
             safety_failures="|".join(sorted(failures)),

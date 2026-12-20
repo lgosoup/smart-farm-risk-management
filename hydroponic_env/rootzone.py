@@ -45,6 +45,11 @@ def transpiration_demand_l_per_hour(state: PhysicalState, config: EnvironmentCon
     return transpiration_demand_l_per_m2_hour(state, config) * config.cultivation_area_m2
 
 
+# states the growth proxy compares with crop.target_ranges (the stress term); any
+# other target range name has no effect on growth (see growth_proxy_interpretation)
+GROWTH_STRESS_STATES = ("water_temperature", "RH", "VPD", "DO", "EC", "pH")
+
+
 def advance_rootzone_crop(
     state: PhysicalState,
     config: EnvironmentConfig,

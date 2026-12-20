@@ -232,6 +232,43 @@ def _scope_and_kpi(
     return out
 
 
+# criteria name -> growth-stress state name (rootzone.GROWTH_STRESS_STATES)
+_CRITERIA_TO_GROWTH = {"water_temperature": "water_temperature", "humidity": "RH", "do": "DO",
+                       "EC": "EC", "pH": "pH"}
+
+
+def growth_proxy_interpretation(crop_config: CropConfig, crop_model) -> Dict[str, object]:
+    """What the biomass proxy uses, per variable, and what it does not (step 15).
+
+    The proxy is RUE x absorbed PAR x exp(-sum of stress severities): a relative
+    indicator of growth conditions, not a yield. Its stress ranges are the crop's
+    fuzzy stable cores (crop_model.optimal_ranges), not the safety criteria; no
+    growth coefficient, danger line or one-sided bound is added here."""
+    from hydroponic_env.rootzone import GROWTH_STRESS_STATES
+
+    from .criteria import Criteria
+
+    criteria = Criteria.from_crop(crop_model)
+    ranges = dict(crop_config.target_ranges)
+    growth_to_criteria = {v: k for k, v in _CRITERIA_TO_GROWTH.items()}
+    used = {}
+    for name, r in ranges.items():
+        if name not in GROWTH_STRESS_STATES:
+            continue
+        bounds = criteria.bounds.get(growth_to_criteria.get(name, ""))
+        used[name] = {"range": list(r), "source": "fuzzy stable core of the crop profile",
+                      "criteria_bounds": list(bounds) if bounds is not None else None}
+    in_growth = {k for k, v in _CRITERIA_TO_GROWTH.items() if v in used}
+    return {
+        "proxy": "biomass_proxy = RUE x absorbed PAR x exp(-sum stress); relative indicator, not yield",
+        "light": "absorbed PAR (DLI enters through light, not through a stress range)",
+        "stress_variables": used,
+        "targets_without_growth_effect": sorted(n for n in ranges if n not in GROWTH_STRESS_STATES),
+        "criteria_not_in_growth": sorted(n for n in criteria.bounds if n not in in_growth),
+        "parameters": {name: {"value": p.value, "quality": p.quality} for name, p in crop_config.parameters.items()},
+    }
+
+
 def _supply_metrics(totals: Mapping[str, float], energy: EnergyConfig,
                     battery_end: Mapping[str, float]) -> Dict[str, object]:
     """PV, battery and grid shares with stated numerators and denominators (step 13).
@@ -838,6 +875,7 @@ def run_physical_episode(
             "learning_summary": learning_summary,
             "state_support": support,
             "parameter_quality": "adapter defaults and legacy priors are assumed unless explicitly configured",
+            "growth_proxy": growth_proxy_interpretation(crop_config, crop_model),
             "config": config_to_dict(config),
             "weather_timeline": [vars(point) for point in scenario.weather],
             "forecast_records": [

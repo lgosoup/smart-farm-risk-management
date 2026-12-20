@@ -311,6 +311,8 @@ class FuzzyOptimizer(Controller):
             "daylight": daylight,
             "observed_outside": sorted(observed.outside),
             "observed_dangers": sorted(observed.dangers),
+            # no danger line for a crop (e.g. lettuce) means "not judged", not "safe"
+            "danger_lines": sorted(self.criteria.limits),
             "uncertain": {
                 "missing": sorted(observed.missing),
                 "not_predicted": sorted(n for n in observed.outside if PREDICTION_ROLES.get(n) != "learned"),
