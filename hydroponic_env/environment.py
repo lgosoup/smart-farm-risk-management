@@ -639,10 +639,16 @@ class HydroponicEnvironment:
         """Return a copy of truth-bearing trace; do not pass it to a controller."""
         return copy.deepcopy(self.trace)
 
-    def latest_evaluation_record(self) -> Optional[dict]:
+    def latest_evaluation_record(self, deep: bool = True) -> Optional[dict]:
         """A copy of the newest trace row only (evaluation_trace()[-1] without copying
-        the whole history every step). None when nothing was recorded."""
-        return copy.deepcopy(self.trace[-1]) if self.trace else None
+        the whole history every step). None when nothing was recorded.
+
+        deep=False returns a new top-level dict whose values are shared with the
+        recorded row (already a deep copy of the step's info): for a caller that only
+        adds keys and does not change nested values."""
+        if not self.trace:
+            return None
+        return copy.deepcopy(self.trace[-1]) if deep else dict(self.trace[-1])
 
     def _roll_local_day(self) -> Optional[dict]:
         """Close the daily light total at local midnight. A day the run did not

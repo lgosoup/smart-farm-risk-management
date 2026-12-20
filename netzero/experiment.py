@@ -269,6 +269,90 @@ def growth_proxy_interpretation(crop_config: CropConfig, crop_model) -> Dict[str
     }
 
 
+class _DecisionSummary:
+    """Per-episode counts of how decisions were made (cheap; always kept)."""
+
+    def __init__(self) -> None:
+        self.decisions = 0
+        self.mode: Dict[str, int] = {}
+        self.safety_key_nonzero: Dict[str, int] = {}
+        self.with_safety_reason = 0
+        self.unavailable_not_commanded = 0
+
+    def add(self, info: Mapping[str, object]) -> None:
+        self.decisions += 1
+        mode = str(info.get("mode", "unknown"))
+        self.mode[mode] = self.mode.get(mode, 0) + 1
+        safety = info.get("safety")
+        if isinstance(safety, Mapping):
+            key = safety.get("key")
+            if isinstance(key, Mapping):
+                for name, value in key.items():
+                    if value:
+                        self.safety_key_nonzero[name] = self.safety_key_nonzero.get(name, 0) + 1
+            if safety.get("reason"):
+                self.with_safety_reason += 1
+        if info.get("unavailable_not_commanded"):
+            self.unavailable_not_commanded += 1
+
+    def as_dict(self) -> Dict[str, object]:
+        return {"decisions": self.decisions, "mode": dict(sorted(self.mode.items())),
+                "safety_key_nonzero": dict(sorted(self.safety_key_nonzero.items())),
+                "with_safety_reason": self.with_safety_reason,
+                "unavailable_not_commanded": self.unavailable_not_commanded}
+
+
+def _control_record(commands, applied, decision_info, controller_observation) -> Dict[str, object]:
+    """One trace row's control part (only built when the trace is on): what the
+    controller asked for, what the environment allowed, what the devices actually
+    did, why, and how the controller chose (its own info, including the reasons)."""
+    requested, allowed, actual, reasons = {}, {}, {}, {}
+    for device_id, outcome in commands.items():
+        requested[device_id] = outcome.requested.value if outcome.requested is not None else None
+        allowed[device_id] = outcome.feasible.value if outcome.feasible is not None else None
+        actual[device_id] = outcome.actual_output
+        if outcome.reasons:
+            reasons[device_id] = list(outcome.reasons)
+    return {"requested": requested, "allowed": allowed, "actual": actual, "reasons": reasons,
+            "learning_input": dict(applied), "selection": decision_info,
+            "controller_observation": dict(controller_observation)}
+
+
+def _scenario_records(scenario, *, full: bool) -> Dict[str, object]:
+    """The weather timeline and the forecast records. With the trace off only their
+    size and a digest are kept: the forecast records alone are ~1 MB per simulated
+    day (every issue time x horizon) and grow with the run length."""
+    import hashlib
+
+    weather = [vars(point) for point in scenario.weather]
+    forecasts = [
+        {"issued_at_step": row.issued_at_step, "valid_at_step": row.valid_at_step,
+         "issued_at": row.issued_at, "valid_time": row.valid_time,
+         "weather": vars(row.weather), "grid": vars(row.grid) if row.grid else None}
+        for row in scenario.forecasts
+    ] if full else None
+    if full:
+        return {"weather_timeline": weather, "forecast_records": forecasts}
+
+    def digest(rows) -> str:
+        h = hashlib.sha256()
+        for row in rows:
+            h.update(repr(row).encode("utf-8"))
+        return h.hexdigest()
+
+    return {
+        "weather_timeline": weather,
+        "forecast_records": {
+            "omitted": "with_trace=False (size and digest only)",
+            "count": len(scenario.forecasts),
+            "sha256": digest((r.issued_at_step, r.valid_at_step, r.issued_at, r.valid_time,
+                              sorted(vars(r.weather).items()),
+                              sorted(vars(r.grid).items()) if r.grid else None)
+                             for r in scenario.forecasts),
+        },
+    }
+
+
 def _supply_metrics(totals: Mapping[str, float], energy: EnergyConfig,
                     battery_end: Mapping[str, float]) -> Dict[str, object]:
     """PV, battery and grid shares with stated numerators and denominators (step 13).
@@ -629,7 +713,7 @@ def run_physical_episode(
         "DO", "EC", "pH", "flow_ratio", "biomass_proxy", "LAI", "DLI", "risk",
         "energy_wh", "grid_import_kwh", "carbon_kg", "cost", "unmet_load_kwh",
     )}
-    control_trace: List[Dict[str, object]] = []
+    decision_summary = _DecisionSummary()
     in_range = alert = danger = 0
     totals = {key: 0.0 for key in (
         "device_load_kwh", "total_load_kwh", "grid_import_kwh", "grid_export_kwh", "pv_kwh",
@@ -770,16 +854,15 @@ def run_physical_episode(
         samples["carbon_kg"].append(float(resources.get("carbon_kg", 0.0)))
         samples["cost"].append(float(resources.get("cost", 0.0)))
         samples["unmet_load_kwh"].append(float(resources.get("unmet_load_kwh", 0.0)))
-        control_trace.append({
-            "step": step,
-            "requested": dict(control),
-            "controller_info": decision_info,
-            "observation": dict(legacy_observation_values(observation_frame)),
-            "events": [event.kind for event in active_events],
-        })
+        decision_summary.add(decision_info)
         if with_trace:
-            trace_row = adapter.environment.latest_evaluation_record()
+            # the environment already deep-copied this row when it recorded it; a shallow
+            # copy is enough to add the keys below without touching the environment's trace
+            trace_row = adapter.environment.latest_evaluation_record(deep=False)
             trace_row["learning"] = learning
+            trace_row["control"] = _control_record(
+                transition.feedback.commands, control, decision_info,
+                legacy_observation_values(observation_frame))
             trace_row["exogenous"] = {
                 "weather": vars(scenario.weather_at(step)),
                 "grid": vars(step_grid),
@@ -876,18 +959,16 @@ def run_physical_episode(
             "decision_interval_minutes": step_minutes,
             "physics_step_minutes": physics_step_minutes,
             "learning_summary": learning_summary,
+            # light aggregates kept with or without the trace (step 18)
+            "decision_summary": decision_summary.as_dict(),
+            "rls_diagnostics": (controller.model.diagnostics()
+                                if controller.model is not None and controller.model.learn else None),
             "state_support": support,
             "parameter_quality": "adapter defaults and legacy priors are assumed unless explicitly configured",
             "growth_proxy": growth_proxy_interpretation(crop_config, crop_model),
             "balance_basis": config.balance_basis(),
             "config": config_to_dict(config),
-            "weather_timeline": [vars(point) for point in scenario.weather],
-            "forecast_records": [
-                {"issued_at_step": row.issued_at_step, "valid_at_step": row.valid_at_step,
-                 "issued_at": row.issued_at, "valid_time": row.valid_time,
-                 "weather": vars(row.weather), "grid": vars(row.grid) if row.grid else None}
-                for row in scenario.forecasts
-            ],
+            **_scenario_records(scenario, full=with_trace),
             "events": [vars(event) for event in scenario.events],
         },
         environment_trace=trace if with_trace else None,
