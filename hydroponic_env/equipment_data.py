@@ -86,6 +86,13 @@ def aerator_kla_per_hour(power_w: float, volume_l: float, scale: float = 1.0) ->
 # ---------------------------------------------------------------------------
 U_COVER_W_M2K = {"double_pe": 4.0, "single_glass": 6.2}
 AIR_HEAT_CAPACITY_J_M3K = 1.2 * 1005.0
+DRY_AIR_GAS_CONSTANT_J_KG_K = 287.05
+AIR_MASS_REFERENCE_TEMPERATURE_C = 20.0
+
+
+def dry_air_density_kg_m3(pressure_kpa: float, temperature_c: float = AIR_MASS_REFERENCE_TEMPERATURE_C) -> float:
+    """Ideal-gas dry-air density rho = p / (R_d T); 1.204 kg/m3 at 101.325 kPa and 20 degC."""
+    return pressure_kpa * 1000.0 / (DRY_AIR_GAS_CONSTANT_J_KG_K * (temperature_c + 273.15))
 
 
 def envelope_ua_w_k(cover_area_m2: float, u_cover_w_m2k: float, ach_per_hour: float, volume_m3: float) -> float:

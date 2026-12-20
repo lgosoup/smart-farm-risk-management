@@ -6,7 +6,7 @@ import copy
 import math
 import random
 from dataclasses import replace
-from typing import Dict, Mapping, Optional, Union
+from typing import Dict, Mapping, Optional, Tuple, Union
 
 from .actions import Action
 from .config import EnvironmentConfig, EquipmentConfig, GridPoint, WeatherPoint
@@ -88,7 +88,8 @@ class HydroponicEnvironment:
             actuator_on_seconds={item.equipment_id: 0.0 for item in self.config.equipment},
             actuator_off_seconds={item.equipment_id: item.min_off_seconds for item in self.config.equipment},
         )
-        if self.config.flow_reference_l_min is not None:
+        self.state.pump_protected = self.state.reservoir_volume_l <= self.config.reservoir.pump_cutoff_l
+        if self.config.flow_reference_l_min is not None and not self.state.pump_protected:
             # A continuously running circulation loop is already primed at reset.
             for item in self.config.equipment:
                 if "flow_l_min" in item.effects_per_hour_at_full_output and item.available:
@@ -214,11 +215,24 @@ class HydroponicEnvironment:
         resource_deltas: Dict[str, float] = {}
         ion_residuals: Dict[str, float] = {}
         water_residual = 0.0
+        vapor_residual = 0.0
+        pump_ids = self.pump_ids()
+        protected_seconds = 0.0
+        protection_volume_l: Optional[float] = None
         overflow_l = 0.0
         power_residual_max_w = 0.0
         for step_duration in substep_durations:
             dt_seconds = float(step_duration)
             outputs = self._advance_actuators(equipment, dt_seconds)
+            if self._update_pump_protection():
+                # dry-run protection: pumps deliver nothing and draw no power this substep
+                for pump_id in pump_ids:
+                    outputs[pump_id] = 0.0
+                    state.actuator_output[pump_id] = 0.0
+                    state.actuator_on_seconds[pump_id] = 0.0
+                    state.actuator_off_seconds[pump_id] += dt_seconds
+                protected_seconds += dt_seconds
+                protection_volume_l = state.reservoir_volume_l
             load_w = self._equipment_load_w(outputs, equipment, interval_seconds, active_weather)
             requested_load_w = load_w
             soc_before = state.battery_soc
@@ -391,10 +405,16 @@ class HydroponicEnvironment:
             resource_deltas["overflow_l"] = overflow_l
 
             self._advance_physics(active_weather, outputs, equipment, dt_seconds)
+            if state.pump_protected or state.reservoir_volume_l <= 0.0:
+                state.flow_ratio = 0.0  # nothing to circulate
             rootzone_info = advance_rootzone_crop(
                 state, self.config, active_weather, outputs, equipment, dt_seconds, actual_transpiration
             )
             totals["condensate_kg"] += rootzone_info["condensate_kg"]
+            for key in ("vapor_added_kg", "vapor_vented_kg"):
+                resource_deltas[key] = resource_deltas.get(key, 0.0) + rootzone_info[key]
+            vapor_residual += (rootzone_info["vapor_added_kg"] - rootzone_info["vapor_vented_kg"]
+                               - rootzone_info["condensate_kg"] - rootzone_info["vapor_storage_change_kg"])
             resource_deltas["transpiration_l"] = resource_deltas.get("transpiration_l", 0.0) + actual_transpiration * hours
             state.time_seconds += dt_seconds
 
@@ -423,6 +443,17 @@ class HydroponicEnvironment:
             },
             "diagnostics": {
                 "water_balance_residual_l": water_residual,
+                "vapor_balance_residual_kg": vapor_residual,
+                "air_dry_mass_kg": self.config.effective_air_dry_mass_kg,
+                "pump_protection": {
+                    "devices": list(pump_ids),
+                    "protected_seconds": protected_seconds,
+                    "active_at_end": state.pump_protected,
+                    "reason": None if protected_seconds == 0 else (
+                        f"저수위 보호: 잔량 {protection_volume_l:.2f} L <= 차단 {self.config.reservoir.pump_cutoff_l:.2f} L, "
+                        f"{self.config.reservoir.pump_restart_l:.2f} L 초과 시 재가동"
+                    ),
+                },
                 "ion_balance_residual_g": ion_residuals,
                 "unknown_action_ids": unknown,
                 "substeps": substeps,
@@ -469,6 +500,23 @@ class HydroponicEnvironment:
     def evaluation_trace(self):
         """Return a copy of truth-bearing trace; do not pass it to a controller."""
         return copy.deepcopy(self.trace)
+
+    def pump_ids(self) -> Tuple[str, ...]:
+        """Circulation pumps: devices that move solution (flow effects)."""
+        return tuple(
+            item.equipment_id for item in self.config.equipment
+            if {"flow_l_min", "flow_delta_per_hour"} & set(item.effects_per_hour_at_full_output)
+        )
+
+    def _update_pump_protection(self) -> bool:
+        state = self._require_state()
+        reservoir = self.config.reservoir
+        if state.pump_protected:
+            if state.reservoir_volume_l > reservoir.pump_restart_l:
+                state.pump_protected = False
+        elif state.reservoir_volume_l <= reservoir.pump_cutoff_l:
+            state.pump_protected = True
+        return state.pump_protected
 
     def _indoor_temperature_for(self, item: EquipmentConfig) -> float:
         state = self._require_state()
@@ -538,7 +586,7 @@ class HydroponicEnvironment:
         state = self._require_state()
         dt_hours = dt_seconds / 3600.0
         c_air = self.config.thermal_capacity_air_j_k
-        c_water = self.config.effective_water_heat_capacity_j_k
+        c_water = self.config.water_heat_capacity_j_k(state.reservoir_volume_l)
 
         air_exchange_per_hour = sum(
             item.effects_per_hour_at_full_output.get("air_exchange_per_hour", 0.0) * outputs[equipment_id]

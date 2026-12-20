@@ -510,6 +510,7 @@ class HydroponicEnvironmentContractAdapter:
             timestamp=next_timestamp,
         )
         actual = native.info["action"]["actual_average_output"]
+        protection = native.info["diagnostics"].get("pump_protection") or {"reason": None, "devices": []}
         outcomes = {}
         for device_id, capability in context.capabilities.devices.items():
             outcomes[device_id] = CommandOutcome(
@@ -517,7 +518,8 @@ class HydroponicEnvironmentContractAdapter:
                 feasible=validation.commands.get(device_id),
                 actual_output=float(actual.get(device_id, 0.0)),
                 actual_unit="fraction",
-                reasons=tuple(issue.message for issue in validation.issues if issue.device_id == device_id),
+                reasons=tuple(issue.message for issue in validation.issues if issue.device_id == device_id)
+                + ((protection["reason"],) if protection["reason"] and device_id in protection["devices"] else ()),
             )
         resources = native.info["resources"]
         feedback = TransitionFeedback(

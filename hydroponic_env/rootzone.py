@@ -30,13 +30,19 @@ def vapor_pressure_deficit_kpa(canopy_temp_c: float, air_humidity_ratio: float, 
     return max(0.0, saturation_vapor_pressure_kpa(canopy_temp_c) - vapor_pressure)
 
 
-def transpiration_demand_l_per_hour(state: PhysicalState, config: EnvironmentConfig) -> float:
+def transpiration_demand_l_per_m2_hour(state: PhysicalState, config: EnvironmentConfig) -> float:
+    """Per m2 of cultivation area: coefficient (L per m2 leaf per h per kPa) x LAI x VPD."""
     crop = config.crop
     if crop is None or state.lai <= 0:
         return 0.0
     vpd = vapor_pressure_deficit_kpa(state.canopy_temperature_c, state.air_humidity_ratio_kg_kg,
                                      config.air_pressure_kpa)
     return crop.transpiration_l_per_m2_h_kpa * state.lai * vpd
+
+
+def transpiration_demand_l_per_hour(state: PhysicalState, config: EnvironmentConfig) -> float:
+    """Whole facility. The only place the per-m2 crop model is multiplied by area."""
+    return transpiration_demand_l_per_m2_hour(state, config) * config.cultivation_area_m2
 
 
 def advance_rootzone_crop(
@@ -48,6 +54,9 @@ def advance_rootzone_crop(
     dt_seconds: float,
     transpiration_l_per_hour: float,
 ) -> dict[str, float]:
+    """`transpiration_l_per_hour` is the whole-facility water actually taken from
+    the reservoir (1 L = 1 kg of vapour). Air vapour uses it as is; the canopy
+    energy balance is per m2 and divides it by the cultivation area."""
     dt_hours = dt_seconds / 3600.0
     crop = config.crop
     pressure = config.air_pressure_kpa
@@ -62,18 +71,23 @@ def advance_rootzone_crop(
         item.effects_per_hour_at_full_output.get("moisture_kg_per_hour", 0.0) * equipment_outputs[equipment_id]
         for equipment_id, item in equipment.items()
     )
-    vapor_added_kg = (max(0.0, transpiration_l_per_hour) + moisture_kg_per_hour) * dt_hours
-    vapor_removed_kg = ventilation * config.air_dry_mass_kg * (
-        state.air_humidity_ratio_kg_kg - rh_out
-    ) * dt_hours
-    state.air_humidity_ratio_kg_kg = max(
-        0.0,
-        state.air_humidity_ratio_kg_kg
-        + (vapor_added_kg - vapor_removed_kg) / config.air_dry_mass_kg,
-    )
+    air_mass = config.effective_air_dry_mass_kg
+    source_kg_per_hour = max(0.0, transpiration_l_per_hour) + moisture_kg_per_hour
+    vapor_added_kg = source_kg_per_hour * dt_hours
+    w0 = state.air_humidity_ratio_kg_kg
+    # m dw/dt = S - n m (w - w_out), solved exactly over the substep so the result
+    # does not depend on the substep length and cannot overshoot w_out. Written with
+    # expm1 so a fan that has nearly stopped (n ~ 1e-100) does not cancel catastrophically.
+    x = max(0.0, ventilation) * dt_hours
+    decay = -math.expm1(-x)                      # 1 - exp(-x)
+    phi = decay / x if x > 1e-12 else 1.0         # (1 - exp(-x)) / x -> 1 as x -> 0
+    w1 = w0 + (rh_out - w0) * decay + vapor_added_kg / air_mass * phi
+    w1 = max(0.0, w1)
+    vapor_vented_kg = vapor_added_kg - (w1 - w0) * air_mass   # negative when outside air is wetter
     saturation_ratio = humidity_ratio_from_rh(state.air_temperature_c, 100.0, pressure)
-    condensate_kg = max(0.0, state.air_humidity_ratio_kg_kg - saturation_ratio) * config.air_dry_mass_kg
-    state.air_humidity_ratio_kg_kg = min(state.air_humidity_ratio_kg_kg, saturation_ratio)
+    condensate_kg = max(0.0, w1 - saturation_ratio) * air_mass
+    state.air_humidity_ratio_kg_kg = min(w1, saturation_ratio)
+    vapor_storage_change_kg = (state.air_humidity_ratio_kg_kg - w0) * air_mass
 
     ppfd_sun = weather.solar_w_m2 * config.solar_par_fraction * config.par_to_ppfd_umol_per_j
     ppfd_led = sum(
@@ -83,11 +97,19 @@ def advance_rootzone_crop(
     ppfd_total = max(0.0, ppfd_sun + ppfd_led)
     canopy_cover = 1.0 - math.exp(-crop.extinction_coefficient * max(0.0, state.lai)) if crop else 0.0
     absorbed_par_w = ppfd_total * config.photon_energy_j_per_umol * canopy_cover
-    latent_w = max(0.0, transpiration_l_per_hour) / 3600.0 * config.latent_heat_vaporization_j_kg
-    canopy_net_w = absorbed_par_w * config.canopy_radiative_absorptivity
-    canopy_net_w -= config.canopy_convective_ua_w_k * (state.canopy_temperature_c - state.air_temperature_c)
-    canopy_net_w -= latent_w
-    state.canopy_temperature_c += canopy_net_w * dt_seconds / config.canopy_heat_capacity_j_k
+    # per m2 of cultivation area: absorbed PAR is already W/m2, so latent heat is too
+    latent_w = (max(0.0, transpiration_l_per_hour) / config.cultivation_area_m2
+                / 3600.0 * config.latent_heat_vaporization_j_kg)
+    # C dTc/dt = P - L - UA (Tc - Ta) with P, L and Ta held over the substep: exact
+    # exponential step (explicit Euler drifted with 5-minute steps, tau = C/UA = 500 s)
+    canopy_source_w = absorbed_par_w * config.canopy_radiative_absorptivity - latent_w
+    ua = config.canopy_convective_ua_w_k
+    if ua > 0:
+        canopy_eq = state.air_temperature_c + canopy_source_w / ua
+        state.canopy_temperature_c = canopy_eq + (state.canopy_temperature_c - canopy_eq) * math.exp(
+            -ua * dt_seconds / config.canopy_heat_capacity_j_k)
+    else:
+        state.canopy_temperature_c += canopy_source_w * dt_seconds / config.canopy_heat_capacity_j_k
 
     do_sat = do_saturation_mg_l(state.water_temperature_c)
     kla_per_hour = DO_THETA ** (state.water_temperature_c - 20.0) * sum(
@@ -170,6 +192,9 @@ def advance_rootzone_crop(
         "relative_humidity_pct": metrics["RH"],
         "transpiration_l_per_hour": transpiration_l_per_hour,
         "condensate_kg": condensate_kg,
+        "vapor_added_kg": vapor_added_kg,
+        "vapor_vented_kg": vapor_vented_kg,
+        "vapor_storage_change_kg": vapor_storage_change_kg,
         "do_saturation_mg_l": do_sat,
         "ec_temperature_compensated_mS_cm": ec_temp_compensated,
     }

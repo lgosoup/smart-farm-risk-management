@@ -146,11 +146,40 @@ class ReservoirConfig:
     leak_l_per_hour: float = 0.0
     stock_solution_l_per_unit: Mapping[str, float] = field(default_factory=dict)
     ion_dose_g_per_unit: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
+    # Dry-run protection of circulation pumps: off at or below the cutoff volume,
+    # back on only above the restart volume (hysteresis). None = fraction of capacity.
+    pump_cutoff_volume_l: Optional[float] = None
+    pump_restart_volume_l: Optional[float] = None
+    # Water heat capacity never uses less than this share of capacity (empty tank guard).
+    min_thermal_volume_fraction: float = 0.01
     parameters: Mapping[str, ParameterValue] = field(default_factory=dict)
+
+    PUMP_CUTOFF_FRACTION = 0.05
+    PUMP_RESTART_FRACTION = 0.10
+
+    @property
+    def pump_cutoff_l(self) -> float:
+        if self.pump_cutoff_volume_l is not None:
+            return self.pump_cutoff_volume_l
+        return self.capacity_l * self.PUMP_CUTOFF_FRACTION
+
+    @property
+    def pump_restart_l(self) -> float:
+        if self.pump_restart_volume_l is not None:
+            return self.pump_restart_volume_l
+        return max(self.pump_cutoff_l, self.capacity_l * self.PUMP_RESTART_FRACTION)
 
     def __post_init__(self) -> None:
         if self.capacity_l <= 0:
             raise ValueError("reservoir.capacity_l must be positive")
+        for name in ("pump_cutoff_volume_l", "pump_restart_volume_l"):
+            value = getattr(self, name)
+            if value is not None and not (math.isfinite(value) and 0.0 <= value <= self.capacity_l):
+                raise ValueError(f"reservoir.{name} must be within [0, capacity]")
+        if self.pump_restart_l < self.pump_cutoff_l:
+            raise ValueError("reservoir.pump_restart_volume_l must not be below the cutoff")
+        if not 0.0 < self.min_thermal_volume_fraction <= 1.0:
+            raise ValueError("reservoir.min_thermal_volume_fraction must be in (0, 1]")
         if not 0 <= self.initial_volume_l <= self.capacity_l:
             raise ValueError("reservoir.initial_volume_l must be within capacity")
         if self.crop_water_uptake_l_per_hour < 0 or self.evaporation_l_per_hour < 0:
@@ -394,11 +423,17 @@ class EnvironmentConfig:
     flow_decay_per_hour: float = 0.05
     flow_floor_ratio: float = 0.4
     flow_max_ratio: float = 1.06
-    air_dry_mass_kg: float = 1000.0
+    # Dry air in the house. An explicit (calibrated) mass wins; otherwise volume x
+    # dry-air density at air_pressure_kpa and 20 degC; otherwise the legacy 1000 kg.
+    air_dry_mass_kg: Optional[float] = None
+    air_volume_m3: Optional[float] = None
+    # Crop area the per-m2 crop model (LAI, transpiration, biomass) is multiplied by.
+    cultivation_area_m2: float = 1.0
     air_pressure_kpa: float = 101.325
     solar_par_fraction: float = 0.48
     par_to_ppfd_umol_per_j: float = 2.0
     photon_energy_j_per_umol: float = 0.218
+    # canopy energy balance is per m2 of cultivation area (J/(K m2), W/(K m2))
     canopy_heat_capacity_j_k: float = 10000.0
     canopy_convective_ua_w_k: float = 20.0
     canopy_radiative_absorptivity: float = 0.5
@@ -432,8 +467,14 @@ class EnvironmentConfig:
             raise ValueError("thermal_capacity_water_j_k must be positive")
         if self.envelope_ua_w_k < 0 or self.water_air_ua_w_k < 0:
             raise ValueError("thermal UA values must be non-negative")
-        if self.air_dry_mass_kg <= 0 or self.air_pressure_kpa <= 0:
-            raise ValueError("air mass and pressure must be positive")
+        if self.air_pressure_kpa <= 0:
+            raise ValueError("air pressure must be positive")
+        for name in ("air_dry_mass_kg", "air_volume_m3"):
+            value = getattr(self, name)
+            if value is not None and not (math.isfinite(value) and value > 0):
+                raise ValueError(f"{name} must be positive")
+        if not (math.isfinite(self.cultivation_area_m2) and self.cultivation_area_m2 > 0):
+            raise ValueError("cultivation_area_m2 must be positive")
         if self.canopy_heat_capacity_j_k <= 0 or self.canopy_convective_ua_w_k < 0:
             raise ValueError("canopy thermal parameters are invalid")
         if not 0.0 <= self.solar_par_fraction <= 1.0:
@@ -459,11 +500,42 @@ class EnvironmentConfig:
         full_steps, remainder_s = divmod(interval_s, nominal_s)
         return (nominal_s,) * full_steps + ((remainder_s,) if remainder_s else ())
 
+    LEGACY_AIR_DRY_MASS_KG = 1000.0
+    WATER_HEAT_CAPACITY_J_LK = 4186.0
+
     @property
-    def effective_water_heat_capacity_j_k(self) -> float:
+    def effective_air_dry_mass_kg(self) -> float:
+        if self.air_dry_mass_kg is not None:
+            return self.air_dry_mass_kg
+        if self.air_volume_m3 is not None:
+            from .equipment_data import dry_air_density_kg_m3
+            return self.air_volume_m3 * dry_air_density_kg_m3(self.air_pressure_kpa)
+        return self.LEGACY_AIR_DRY_MASS_KG
+
+    @property
+    def air_dry_mass_source(self) -> str:
+        if self.air_dry_mass_kg is not None:
+            return "explicit"
+        if self.air_volume_m3 is not None:
+            return "volume x dry-air density (20 degC)"
+        return "legacy default 1000 kg"
+
+    def water_heat_capacity_j_k(self, volume_l: float) -> float:
+        """Heat capacity of the nutrient solution that is actually in the tank.
+
+        An explicit thermal_capacity_water_j_k (calibrated, e.g. tank and piping
+        included) is used as is. Otherwise volume x 4186 J/(L K), never below
+        min_thermal_volume_fraction of capacity so an empty tank cannot divide by 0.
+        """
         if self.thermal_capacity_water_j_k is not None:
             return self.thermal_capacity_water_j_k
-        return self.reservoir.capacity_l * 4186.0
+        floor = self.reservoir.capacity_l * self.reservoir.min_thermal_volume_fraction
+        return max(float(volume_l), floor) * self.WATER_HEAT_CAPACITY_J_LK
+
+    @property
+    def effective_water_heat_capacity_j_k(self) -> float:
+        """Heat capacity at the initial volume (kept for callers without state)."""
+        return self.water_heat_capacity_j_k(self.reservoir.initial_volume_l)
 
 
 @dataclass(frozen=True)
@@ -703,6 +775,27 @@ def config_from_netzero_facility(
         ua, air_capacity = 30.0, 100000.0
         envelope_source = "adapter MVP default (about 7.5 m2 of double-PE cover)"
         envelope_quality = "assumed"
+    # dry air: explicit calibrated mass (with its source) > house volume x density
+    air_volume = volume_m3 if volume_m3 else air_capacity / ed.AIR_HEAT_CAPACITY_J_M3K
+    explicit_mass = envelope.get("air_dry_mass_kg") if envelope else None
+    if explicit_mass is not None:
+        mass_source = envelope.get("air_dry_mass_source")
+        if not mass_source:
+            raise ValueError("envelope.air_dry_mass_kg needs envelope.air_dry_mass_source")
+        air_mass_param = ParameterValue(float(explicit_mass), "kg", "measured", str(mass_source))
+    else:
+        mass = air_volume * ed.dry_air_density_kg_m3(101.325)
+        air_mass_param = ParameterValue(
+            mass, "kg", envelope_quality if volume_m3 else "assumed",
+            ("envelope volume_m3" if volume_m3 else "volume implied by the default air heat capacity")
+            + " x dry-air density 1.204 kg/m3 (101.325 kPa, 20 degC)",
+        )
+    area = facility.raw.get("cultivation_area_m2")
+    area_m2 = float(area) if area is not None else 1.0
+    area_param = ParameterValue(
+        area_m2, "m2", "estimated" if area is not None else "assumed",
+        "facility cultivation_area_m2" if area is not None else "no cultivation_area_m2 in profile; 1 m2 keeps per-m2 values",
+    )
     return EnvironmentConfig(
         facility_id=facility.facility_id,
         decision_interval_minutes=decision_interval_minutes,
@@ -714,6 +807,9 @@ def config_from_netzero_facility(
         initial_air_temperature_c=25.0,
         initial_water_temperature_c=22.0,
         thermal_capacity_air_j_k=air_capacity,
+        air_volume_m3=air_volume,
+        air_dry_mass_kg=float(explicit_mass) if explicit_mass is not None else None,
+        cultivation_area_m2=area_m2,
         envelope_ua_w_k=ua,
         water_air_ua_w_k=5.0,
         sensor_noise_sd=dict(ed.SENSOR_NOISE_SD),
@@ -723,6 +819,8 @@ def config_from_netzero_facility(
         parameters={
             "thermal_capacity_air_j_k": ParameterValue(air_capacity, "J/K", envelope_quality, envelope_source),
             "envelope_ua_w_k": ParameterValue(ua, "W/K", envelope_quality, envelope_source),
+            "air_dry_mass_kg": air_mass_param,
+            "cultivation_area_m2": area_param,
             "water_air_ua_w_k": ParameterValue(5.0, "W/K", "assumed", "adapter MVP default"),
             "air_exchange_per_hour": ParameterValue(0.5, "1/h", "assumed", "legacy air_exchange capability default"),
             "sensor_noise_and_bias": ParameterValue(

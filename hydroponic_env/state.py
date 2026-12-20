@@ -39,6 +39,7 @@ class PhysicalState:
     actuator_output: Dict[str, float] = field(default_factory=dict)
     actuator_on_seconds: Dict[str, float] = field(default_factory=dict)
     actuator_off_seconds: Dict[str, float] = field(default_factory=dict)
+    pump_protected: bool = False  # circulation pumps held off by low reservoir level
 
     def as_evaluation_dict(self) -> Dict[str, object]:
         return {
@@ -69,4 +70,5 @@ class PhysicalState:
             "unmet_load_w": self.unmet_load_w,
             "auxiliary_sensors": dict(self.auxiliary_sensors),
             "actuator_output": dict(self.actuator_output),
+            "pump_protected": self.pump_protected,
         }
