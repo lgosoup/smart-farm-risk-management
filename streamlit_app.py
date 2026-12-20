@@ -9,12 +9,12 @@ import streamlit as st
 
 import matplotlib as mpl
 from matplotlib import font_manager
-from labels import membership_label_english
 
 BASE_DIR = Path(__file__).resolve().parent / "fuzzyLogic"
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+from labels import membership_label_english  # noqa: E402
 from config import load_config  # noqa: E402
 from fuzzify import (
     compute_delta_flags,
