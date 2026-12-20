@@ -20,9 +20,38 @@ from .simulator import Climate
 
 @dataclass
 class Context:
+    """t: hour index (legacy 60-min path: the step itself).
+
+    time_h / step_h put predictions on the control time axis: the k-th predicted
+    state is at time_h + k * step_h hours (relative to the run start), so a
+    15-minute run queries weather/grid at quarter hours, not at t + k hours.
+    Without time_h the legacy behaviour is kept (time_h = t, step_h = 1)."""
+
     t: int
     climate: Climate
     grid: GridProfile
+    time_h: Optional[float] = None
+    step_h: float = 1.0
+
+    def at(self, k: int = 0) -> float:
+        """Time (hours since run start) of the state k control steps ahead."""
+        base = float(self.t) if self.time_h is None else float(self.time_h)
+        return base + k * float(self.step_h)
+
+    def steps_for_hours(self, hours: float) -> int:
+        """Number of control steps covering an hour-based window (at least 1)."""
+        return max(1, int(round(float(hours) / float(self.step_h))))
+
+
+def _at(ctx, k: int = 0) -> float:
+    """Context.at for any context object; duck-typed contexts with only t use t + k."""
+    at = getattr(ctx, "at", None)
+    return at(k) if callable(at) else float(ctx.t) + k
+
+
+def _steps_for_hours(ctx, hours: float) -> int:
+    step_h = float(getattr(ctx, "step_h", 1.0) or 1.0)
+    return max(1, int(round(float(hours) / step_h)))
 
 
 class Controller:
@@ -40,12 +69,26 @@ class Controller:
     def decide(self, obs: Mapping[str, float], ctx: Context) -> Tuple[Control, Dict[str, object]]:
         raise NotImplementedError
 
+    last_update: Optional[Dict[str, object]] = None
+
     def observe(self, obs: Mapping[str, float], control: Control, ctx: Context, obs_next: Mapping[str, float]) -> None:
-        if self.model is not None:
-            modeled = ("water_temperature", "flow_ratio", "EC", "turbidity")
-            if self._invalid_inputs(obs, modeled) or self._invalid_inputs(obs_next, modeled):
-                return
-            self.model.update(obs, control, ctx.climate.outdoor_temp(ctx.t), ctx.climate.sun(ctx.t), obs_next)
+        """Learn from one transition. `control` must be what the devices actually did
+        over the interval, in device units (see LegacyControllerAdapter.observe).
+        Transitions with an invalid observation before or after are skipped."""
+        if self.model is None:
+            self.last_update = {"updated": False, "reason": "학습 모델 없음"}
+            return
+        modeled = ("water_temperature", "flow_ratio", "EC", "turbidity")
+        invalid = self._invalid_inputs(obs, modeled) + [f"next:{v}" for v in self._invalid_inputs(obs_next, modeled)]
+        if invalid:
+            self.last_update = {"updated": False, "reason": "관측 불량", "invalid_inputs": invalid}
+            return
+        if not self.model.learn:
+            self.last_update = {"updated": False, "reason": "학습 꺼짐"}
+            return
+        now = _at(ctx, 0)
+        self.model.update(obs, control, ctx.climate.outdoor_temp(now), ctx.climate.sun(now), obs_next)
+        self.last_update = {"updated": True, "time_h": now}
 
     def set_facility(self, facility: Facility) -> None:
         self.facility = facility
@@ -72,7 +115,7 @@ class ThresholdController(Controller):
             return self.facility.idle_control(), {"mode": "sensor_invalid", "invalid_inputs": invalid}
         tg = self.crop.targets
         wt, fr, ec = obs["water_temperature"], obs["flow_ratio"], obs["EC"]
-        outdoor = ctx.climate.outdoor_temp(ctx.t)
+        outdoor = ctx.climate.outdoor_temp(_at(ctx, 0))
         u = self.facility.idle_control()
         for d in self.facility.devices:
             top = max(d.levels)
@@ -252,16 +295,18 @@ class FuzzyOptimizer(Controller):
             return None
         lo, hi = rng
         width = max(hi - lo, 1e-3)
-        W = max(1, int(self.w.precool_window_h))
-        t, clim, grid = ctx.t, ctx.climate, ctx.grid
+        # the window is in hours; the model steps once per control interval
+        # (8 h = 8 steps at 60 min, 32 steps at 15 min)
+        n_steps = _steps_for_hours(ctx, max(1, int(self.w.precool_window_h)))
+        clim, grid = ctx.climate, ctx.grid
         # will the water need cooling soon if we do nothing?
         idle = self.facility.idle_control()
         x = dict(obs)
         need_hours = []
-        for k in range(W):
-            x = self.model.predict(x, idle, clim.outdoor_temp(t + k), clim.sun(t + k))
+        for k in range(n_steps):
+            x = self.model.predict(x, idle, clim.outdoor_temp(_at(ctx, k)), clim.sun(_at(ctx, k)))
             if float(x["water_temperature"]) >= hi - 0.25 * width:
-                need_hours.append(t + k + 1)
+                need_hours.append(_at(ctx, k + 1))
         if not need_hours:
             return None
         kwh_per_c = self._kwh_per_degree()
@@ -270,7 +315,8 @@ class FuzzyOptimizer(Controller):
         # cost of the hours in which the cooling would otherwise happen
         f_future = sum(grid.weighted_cost_factor(h, self.w.w_carbon, self.w.w_price) for h in need_hours) / len(need_hours)
         coupling = (self.model.coefficients().get("water_temperature") or {}).get("ambient", 0.1)
-        retention = max(0.0, 1.0 - max(float(coupling), 0.0)) ** (W / 2.0)
+        # the learned coupling is per control step, so the exponent counts steps
+        retention = max(0.0, 1.0 - max(float(coupling), 0.0)) ** (n_steps / 2.0)
         value = self.w.energy * retention * f_future * kwh_per_c / self.w.energy_normalizer_kwh
         return value, lo + self.w.precool_floor_frac * width, hi
 
@@ -285,9 +331,10 @@ class FuzzyOptimizer(Controller):
         if not self.always and not ev_now.is_alert:
             u = self.facility.idle_control()
             self.prev = u
-            return u, {"mode": "monitor", "risk_now": ev_now.risk_score, "pred_next": self.model.predict(obs, u, ctx.climate.outdoor_temp(ctx.t), ctx.climate.sun(ctx.t))}
+            return u, {"mode": "monitor", "risk_now": ev_now.risk_score, "pred_next": self.model.predict(obs, u, ctx.climate.outdoor_temp(_at(ctx, 0)), ctx.climate.sun(_at(ctx, 0)))}
 
-        t, clim, grid = ctx.t, ctx.climate, ctx.grid
+        # horizon counts control steps; the k-th prediction uses inputs at _at(ctx, k)
+        t, clim, grid = _at(ctx, 0), ctx.climate, ctx.grid
         idle = self.facility.idle_control()
         candidates = self.facility.candidates(self.needed_functions(obs))
         plan = self._precool_plan(obs, ctx) if self.precool else None
@@ -303,7 +350,7 @@ class FuzzyOptimizer(Controller):
             # (constant-input rollout), so pre-cooling before a hot hour pays off
             x = x1
             for k in range(1, self.horizon):
-                x = self.model.predict(x, c, clim.outdoor_temp(t + k), clim.sun(t + k))
+                x = self.model.predict(x, c, clim.outdoor_temp(_at(ctx, k)), clim.sun(_at(ctx, k)))
                 evk = self.crop.evaluate(x)
                 risks.append(evk.risk_score)
                 violation += 0.5 * self._violation(evk)

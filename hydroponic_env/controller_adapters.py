@@ -6,6 +6,7 @@ episode loop, controller policy, environment truth, or evaluation metrics.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -231,6 +232,47 @@ def make_decision_context(
     )
 
 
+def learning_inputs(
+    requested_control: Mapping[str, float],
+    feedback: TransitionFeedback,
+    capabilities: CapabilitySet,
+    native_units: Mapping[str, str],
+) -> tuple[Dict[str, float], list]:
+    """Actual per-device inputs in controller (native) units, plus devices without one.
+
+    Returns (control, missing). control falls back to the requested value only for
+    devices listed in missing; callers must not learn from it when missing is set.
+    """
+    control: Dict[str, float] = dict(requested_control)
+    missing = []
+    for device_id in requested_control:
+        outcome = feedback.commands.get(device_id)
+        capability = capabilities.devices.get(device_id)
+        actual = outcome.actual_output if outcome is not None else None
+        if outcome is None or capability is None:
+            missing.append({"device": device_id, "reason": "결과 없음"})
+            continue
+        if actual is None or not math.isfinite(float(actual)):
+            missing.append({"device": device_id, "reason": "실제 출력 없음"})
+            continue
+        unit = outcome.actual_unit
+        if unit == "fraction":
+            # average output as a share of this interval's maximum command
+            value_cap_unit = float(actual) * float(capability.maximum)
+        elif unit is not None and _to_native_unit(0.0, unit)[1] == _to_native_unit(0.0, capability.unit)[1]:
+            value_cap_unit = float(actual)  # already in the device unit; no re-conversion
+        else:
+            missing.append({"device": device_id, "reason": f"단위 불일치({unit} ≠ {capability.unit})"})
+            continue
+        value, native_unit = _to_native_unit(value_cap_unit, capability.unit)
+        expected = native_units.get(device_id, native_unit)
+        if native_unit != expected:
+            missing.append({"device": device_id, "reason": f"단위 불일치({native_unit} ≠ {expected})"})
+            continue
+        control[device_id] = value
+    return control, missing
+
+
 class LegacyControllerAdapter:
     """Wrap a legacy decide(obs, ctx) controller as the v1 typed protocol."""
 
@@ -240,6 +282,7 @@ class LegacyControllerAdapter:
         self._pending = None
         self._native_units: Dict[str, str] = {}
         self.last_info: Mapping[str, object] = {}
+        self.last_learning: Mapping[str, object] = {}
 
     def reset(self, run_info) -> None:
         self._pending = None
@@ -258,7 +301,7 @@ class LegacyControllerAdapter:
             self._native_units[device_id] = _to_native_unit(0.0, unit)[1]
             commands[device_id] = DeviceCommand(device_id, "set", float(value), unit)
         self.last_info = info if isinstance(info, Mapping) else {"legacy_info": str(info)}
-        self._pending = (legacy_obs, dict(control), legacy_context)
+        self._pending = (legacy_obs, dict(control), legacy_context, context.capabilities)
         return ControllerDecision(
             decision_id=context.decision_id,
             issued_at=context.timestamp,
@@ -268,20 +311,45 @@ class LegacyControllerAdapter:
         )
 
     def observe(self, feedback: TransitionFeedback) -> None:
+        """Pass the transition to the controller with what the devices actually did.
+
+        Learning input per device = actual average output over the interval, in the
+        controller's device unit: a "fraction" output is multiplied by that
+        interval's maximum command (15-min heat pump: 0.2 x 15 min = 3 min); an
+        output already in the device unit (mL, L, min) is used as is. Outage, lag
+        and min-on/off holds therefore reach the model as the input that really
+        happened, not as a weaker device effect.
+
+        Update policy (recorded in last_learning):
+        - any device without a usable actual output (missing, non-finite, unknown
+          unit) -> the transition is not learned; requested or allowed commands are
+          never substituted, because their gap to reality would be learned as a
+          device-performance change;
+        - invalid observation before/after -> the controller skips the update
+          (Controller.observe);
+        - environment diagnostics (degraded devices, true effects) are not passed.
+        """
         if self._pending is None:
             raise RuntimeError("decide() must be called before observe()")
-        before, requested_control, legacy_context = self._pending
-        control = dict(requested_control)
-        for device_id, outcome in feedback.commands.items():
-            feasible = outcome.feasible
-            if feasible is not None and feasible.mode == "set":
-                value, native_unit = _to_native_unit(feasible.value, feasible.unit)
-                expected_unit = self._native_units.get(device_id, native_unit)
-                if native_unit == expected_unit:
-                    control[device_id] = value
+        before, requested_control, legacy_context, capabilities = self._pending
+        control, missing = learning_inputs(
+            requested_control, feedback, capabilities, self._native_units
+        )
+        record: Dict[str, object] = {
+            "interval_start": feedback.interval_start,
+            "interval_end": feedback.interval_end,
+            "inputs": dict(control),
+        }
+        self._pending = None
+        if missing:
+            record.update({"updated": False, "reason": "실제 출력 없음", "missing": missing})
+            self.last_learning = record
+            return
         after = legacy_observation_values(feedback.next_observation)
         self.controller.observe(before, control, legacy_context, after)
-        self._pending = None
+        update = getattr(self.controller, "last_update", None)
+        record.update(update if isinstance(update, Mapping) else {"updated": None})
+        self.last_learning = record
 
     def set_facility(self, facility: Facility) -> None:
         if hasattr(self.controller, "set_facility"):

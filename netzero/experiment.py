@@ -64,13 +64,15 @@ class _IssuedWeatherView:
             if row.issued_at_step == step
         }
 
-    def _at_hour(self, hour: int):
-        target_step = int(hour) * self.steps_per_hour
+    def _at_hour(self, hour: float):
+        # hour = hours since run start on the control time axis (Context.at(k));
+        # 15-minute steps give quarter hours, which map back to exact step indices
+        target_step = int(round(float(hour) * self.steps_per_hour))
         if target_step <= self.step:
             return self.current
         return self.forecasts.get(target_step, self.current)
 
-    def outdoor_temp(self, hour: int) -> float:
+    def outdoor_temp(self, hour: float) -> float:
         return self._at_hour(hour).outdoor_temperature_c
 
     def sun(self, hour: int) -> float:
@@ -92,8 +94,8 @@ class _IssuedGridView:
             if row.issued_at_step == step and row.grid is not None
         }
 
-    def _at_hour(self, hour: int):
-        target_step = int(hour) * self.steps_per_hour
+    def _at_hour(self, hour: float):
+        target_step = int(round(float(hour) * self.steps_per_hour))
         if target_step <= self.step or self.current is None:
             return self.current
         return self.forecasts.get(target_step, self.current)
@@ -108,12 +110,12 @@ class _IssuedGridView:
 
     @property
     def ef_mean(self) -> float:
-        base_hour = self.step // self.steps_per_hour
+        base_hour = self.step / self.steps_per_hour
         return sum(self.ef(base_hour + offset) for offset in range(24)) / 24.0
 
     @property
     def price_mean(self) -> float:
-        base_hour = self.step // self.steps_per_hour
+        base_hour = self.step / self.steps_per_hour
         return sum(self.price_at(base_hour + offset) for offset in range(24)) / 24.0
 
     def weighted_cost_factor(self, hour: int, w_carbon: float = 0.5, w_price: float = 0.5) -> float:
@@ -492,6 +494,8 @@ def run_physical_episode(
             t=current_step // steps_per_hour,
             climate=_IssuedWeatherView(scenario, current_step, solar_peak_w_m2, step_minutes),
             grid=_IssuedGridView(scenario, current_step, step_minutes),
+            time_h=current_step / steps_per_hour,
+            step_h=step_minutes / 60.0,
         ),
     )
     controller_adapter.reset(ControllerRunInfo(
@@ -527,6 +531,7 @@ def run_physical_episode(
     max_power_residual_w = 0.0
     max_water_residual_l = 0.0
     applied: set[int] = set()
+    learning_summary: Dict[str, object] = {"updated": 0, "skipped": {}}
 
     for step in range(total_steps):
         active_events = scenario.events_at(step)
@@ -575,6 +580,13 @@ def run_physical_episode(
             water_available_l_per_hour=water_limit,
         )
         controller_adapter.observe(transition.feedback)
+        learning = dict(controller_adapter.last_learning)
+        if learning.get("updated"):
+            learning_summary["updated"] = int(learning_summary["updated"]) + 1
+        else:
+            skipped = learning_summary["skipped"]
+            reason = str(learning.get("reason", "unknown"))
+            skipped[reason] = skipped.get(reason, 0) + 1  # type: ignore[union-attr]
         native_result: StepResult = transition.native_result
         next_observation = native_result.observation.as_dict()
         control = transition.applied_commands
@@ -638,6 +650,7 @@ def run_physical_episode(
         })
         if with_trace:
             trace_row = adapter.environment.evaluation_trace()[-1]
+            trace_row["learning"] = learning
             trace_row["exogenous"] = {
                 "weather": vars(scenario.weather_at(step)),
                 "grid": vars(step_grid),
@@ -715,6 +728,7 @@ def run_physical_episode(
             "seed": seed,
             "decision_interval_minutes": step_minutes,
             "physics_step_minutes": physics_step_minutes,
+            "learning_summary": learning_summary,
             "parameter_quality": "adapter defaults and legacy priors are assumed unless explicitly configured",
             "config": config_to_dict(config),
             "weather_timeline": [vars(point) for point in scenario.weather],
