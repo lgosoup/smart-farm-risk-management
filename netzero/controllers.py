@@ -29,6 +29,18 @@ from .criteria import (
 from .energy_estimate import CandidateEnergy, EnergyEstimator
 from .model import LearnedDynamics
 
+# lexicographic safety rank of a candidate, in this order (see FuzzyOptimizer._safety_key)
+SAFETY_KEY = (
+    "aggravated_observed_dangers",
+    "predicted_dangers",
+    "danger_deviation",
+    "aggravated_observed",
+    "predicted_outside",
+    "deviation",
+    "unaddressed_observed",
+    "uncertain_actions",
+)
+
 LEARNED_CRITERIA = tuple(name for name, role in PREDICTION_ROLES.items() if role == "learned")
 from .simulator import Climate
 
@@ -241,7 +253,8 @@ class FuzzyOptimizer(Controller):
         self.criteria = Criteria.from_crop(crop)
 
     # ------------------------------------------------------------------
-    def needed_functions(self, obs: Mapping[str, float], daylight: Optional[bool] = None) -> List[str]:
+    def needed_functions(self, obs: Mapping[str, float], daylight: Optional[bool] = None,
+                         outdoor: Optional[float] = None) -> List[str]:
         """Which functions could help now. Devices outside these stay at minimum.
 
         With `daylight` known, states the model does not predict but whose device
@@ -270,6 +283,12 @@ class FuzzyOptimizer(Controller):
                 for role, (target, sign) in CRITERIA_DIRECTIONS.items():
                     if target == name and sign == needed_sign and role not in need:
                         need.append(role)
+            # a fan moves the air toward the outdoor air: open it when that is the needed way
+            air_sign = self._needed_sign("air", readings.get("air"), daylight)
+            if (air_sign != 0 and "air_exchange" not in need and outdoor is not None
+                    and readings.get("air") is not None
+                    and (float(outdoor) - float(readings["air"])) * air_sign > 0):
+                need.append("air_exchange")
         return need
 
     _first_timestamp: Optional[str] = None
@@ -318,23 +337,73 @@ class FuzzyOptimizer(Controller):
             return -1
         return 0
 
-    def _pushes_toward(self, control: Control, name: str, value: Optional[float], daylight: bool) -> bool:
-        needed = self._needed_sign(name, value, daylight)
-        if needed == 0:
-            return False
+    def _direct_signs(self, control: Control, name: str, readings, outdoor: Optional[float]) -> List[int]:
+        """Signs of the direct effect each running device has on an unpredicted state.
+
+        +1/-1 from the device roles (CRITERIA_DIRECTIONS). A ventilation fan moves
+        indoor air toward the outdoor air: its sign on "air" is sign(outdoor - air)
+        when both are known, and 0 (direction unknown) otherwise."""
+        signs: List[int] = []
         for d in self.facility.devices:
             if d.id in self.unavailable or control.get(d.id, 0.0) <= d.min_level:
                 continue
-            if any(CRITERIA_DIRECTIONS.get(role) == (name, needed) for role in d.functions):
-                return True
-        return False
+            for role in d.functions:
+                target = CRITERIA_DIRECTIONS.get(role)
+                if target is not None and target[0] == name:
+                    signs.append(target[1])
+            if name == "air" and d.type == "ventilation_fan":
+                air = readings.get("air")
+                if air is None or outdoor is None or not math.isfinite(float(outdoor)):
+                    signs.append(0)
+                elif abs(float(outdoor) - float(air)) > 1e-9:
+                    signs.append(1 if float(outdoor) > float(air) else -1)
+        return signs
 
-    def _safety_key(self, states, control: Control, readings, observed, daylight: bool):
-        """Lexicographic safety rank of one candidate (smaller is safer):
-        predicted danger lines crossed, predicted states outside the bounds,
-        their normalised deviation (later steps weigh 0.5), then observed
-        violations of unpredicted states this candidate does not push back."""
-        dangers, outside, dev = set(), set(), 0.0
+    def _pushes_toward(self, control: Control, name: str, value: Optional[float], daylight: bool,
+                       readings=None, outdoor: Optional[float] = None) -> bool:
+        """A running device moves the state back toward its bounds and none moves it away."""
+        needed = self._needed_sign(name, value, daylight)
+        if needed == 0:
+            return False
+        signs = self._direct_signs(control, name, readings or {name: value}, outdoor)
+        return needed in signs and -needed not in signs
+
+    def _observed_actions(self, control: Control, readings, observed, daylight: bool,
+                          outdoor: Optional[float]) -> Dict[str, List[str]]:
+        """Direct actions on observed, unpredicted states (step 11).
+
+        aggravated  observed outside its bounds and a running device pushes it further
+                    out (also when another device pushes it back: opposite commands)
+        uncertain   a running device acts on it but its reading is missing or the
+                    direction is unknown: never counted as safe"""
+        aggravated, uncertain = [], []
+        for name in sorted(set(t for t, _ in CRITERIA_DIRECTIONS.values()) | {"air"}):
+            if PREDICTION_ROLES.get(name) == "learned":
+                continue
+            signs = self._direct_signs(control, name, readings, outdoor)
+            if not signs:
+                continue
+            value = readings.get(name)
+            if value is None or 0 in signs:
+                uncertain.append(name)
+                continue
+            needed = self._needed_sign(name, value, daylight)
+            if needed != 0 and name in observed.outside and -needed in signs:
+                aggravated.append(name)
+        return {"aggravated": aggravated, "uncertain": uncertain}
+
+    def _safety_key(self, states, control: Control, readings, observed, daylight: bool,
+                    outdoor: Optional[float] = None):
+        """Lexicographic safety rank of one candidate (smaller is safer), see SAFETY_KEY:
+        0 observed danger states this candidate pushes further out,
+        1 predicted danger lines crossed + observed danger states left unaddressed,
+        2 normalised deviation of the predicted states past a danger line,
+        3 observed outside states it pushes further out,
+        4 predicted states outside the bounds,
+        5 their normalised deviation (later steps weigh 0.5),
+        6 observed violations of unpredicted states it does not push back,
+        7 direct actions on states whose reading or direction is unknown."""
+        dangers, outside, dev, danger_dev = set(), set(), 0.0, 0.0
         for k, x in enumerate(states):
             r = dict(readings)
             for name, role in PREDICTION_ROLES.items():
@@ -344,13 +413,43 @@ class FuzzyOptimizer(Controller):
             dangers |= res.dangers
             outside |= res.outside
             dev += (1.0 if k == 0 else 0.5) * sum(res.normalized.values())
+            danger_dev += (1.0 if k == 0 else 0.5) * sum(res.normalized.get(n, 0.0) for n in res.dangers)
         unaddressed = sorted(
             name for name in observed.outside - set(LEARNED_CRITERIA)
             if not (PREDICTION_ROLES.get(name) == "direction_only"
-                    and self._pushes_toward(control, name, readings.get(name), daylight))
+                    and self._pushes_toward(control, name, readings.get(name), daylight, readings, outdoor))
         )
-        key = (len(dangers), len(outside), round(dev, 4), len(unaddressed))
-        return key, {"dangers": sorted(dangers), "outside": sorted(outside), "unaddressed": unaddressed}
+        # an observed danger nobody can act on (e.g. pH) weighs the same on every candidate
+        unaddressed_dangers = sorted(n for n in unaddressed if n in observed.dangers
+                                     and self._can_address(n, readings, daylight, outdoor))
+        actions = self._observed_actions(control, readings, observed, daylight, outdoor)
+        aggravated = actions["aggravated"]
+        key = (
+            sum(1 for n in aggravated if n in observed.dangers),
+            len(dangers) + len(unaddressed_dangers),
+            round(danger_dev, 4),
+            len(aggravated),
+            len(outside),
+            round(dev, 4),
+            len(unaddressed),
+            len(actions["uncertain"]),
+        )
+        return key, {"dangers": sorted(dangers), "outside": sorted(outside), "unaddressed": unaddressed,
+                     "unaddressed_dangers": unaddressed_dangers, "aggravated": aggravated,
+                     "uncertain_actions": actions["uncertain"]}
+
+    def _can_address(self, name: str, readings, daylight: bool, outdoor: Optional[float]) -> bool:
+        """Some available device could push this observed state back (all at full output)."""
+        full = {d.id: max(d.levels) for d in self.facility.devices}
+        needed = self._needed_sign(name, readings.get(name), daylight)
+        if needed == 0:
+            return False
+        for d in self.facility.devices:
+            if d.id in self.unavailable:
+                continue
+            if needed in self._direct_signs({d.id: full[d.id]}, name, readings, outdoor):
+                return True
+        return False
 
     def set_energy_estimator(self, estimator: Optional[EnergyEstimator]) -> None:
         """Cost candidates by estimated purchase and fuel instead of rated power."""
@@ -546,7 +645,8 @@ class FuzzyOptimizer(Controller):
         # horizon counts control steps; the k-th prediction uses inputs at _at(ctx, k)
         t, clim, grid = _at(ctx, 0), ctx.climate, ctx.grid
         idle = self._safe_idle()
-        candidates = self.facility.candidates(self.needed_functions(obs, daylight), self.unavailable)
+        candidates = self.facility.candidates(self.needed_functions(obs, daylight, clim.outdoor_temp(t)),
+                                              self.unavailable)
         report = dict(self.facility.last_candidate_report)
         if not candidates:
             self.prev = idle
@@ -601,14 +701,19 @@ class FuzzyOptimizer(Controller):
                 + (self.w.infeasible_penalty if infeasible else 0.0)
                 - (plan[0] * stored if plan else 0.0)
             )
-            safety_key, safety_detail = self._safety_key(rollout, run, readings, observed, daylight)
+            safety_key, safety_detail = self._safety_key(rollout, run, readings, observed, daylight,
+                                                         clim.outdoor_temp(t))
             scored.append((round(violation, 3), J, c, x1, ev1, safety_key, safety_detail, settled))
         # 0) the shared safety criteria come first: a safe candidate wins however
         #    much it costs; if none is safe, the least violating one is taken
         pool = scored
-        for i in range(4):
+        stages = []
+        for i, stage in enumerate(SAFETY_KEY):
             best = min(row[5][i] for row in pool)
-            pool = [row for row in pool if row[5][i] <= best + (1e-6 if i == 2 else 0)]
+            kept = [row for row in pool if row[5][i] <= best + (1e-6 if stage.endswith("deviation") else 0)]
+            if len(kept) < len(pool):
+                stages.append({"stage": stage, "removed": len(pool) - len(kept), "kept": len(kept)})
+            pool = kept
         # 1) keep the crop in its optimal range (lexicographic, with tolerance),
         # 2) then minimise energy/carbon, risk and wear among those candidates
         v_min = min(row[0] for row in pool)
@@ -616,17 +721,35 @@ class FuzzyOptimizer(Controller):
         # equal objectives: the order the candidates were listed in must not decide
         _, J, u, x1, ev1, safety_key, safety_detail, settled = min(
             feasible, key=lambda row: (round(row[1], 9), _control_key(row[2])))
-        reason = None
+        reasons = []
         if safety_key[0] > 0:
-            reason = "모든 후보가 위험선을 넘는다고 예측됨: 위반이 가장 작은 후보 선택 (" + ", ".join(safety_detail["dangers"]) + ")"
-        elif safety_key[1] > 0:
-            reason = "모든 후보가 기준 범위 밖으로 예측됨: 이탈이 가장 작은 후보 선택 (" + ", ".join(safety_detail["outside"]) + ")"
+            reasons.append("모든 후보가 관측된 위험 상태를 더 악화시킴: 악화가 가장 적은 후보 선택 ("
+                           + ", ".join(n for n in safety_detail["aggravated"] if n in observed.dangers) + ")")
+        if safety_key[1] > 0:
+            names = safety_detail["dangers"] + safety_detail["unaddressed_dangers"]
+            reasons.append("모든 후보가 위험선을 넘는다고 예측되거나 관측된 위험에 대응하지 못함: "
+                           "위반이 가장 작은 후보 선택 (" + ", ".join(names) + ")")
+        if safety_key[3] > safety_key[0]:
+            reasons.append("모든 후보가 관측된 범위 이탈을 키움: 악화가 가장 적은 후보 선택 ("
+                           + ", ".join(safety_detail["aggravated"]) + ")")
+        if safety_key[4] > 0:
+            reasons.append("모든 후보가 기준 범위 밖으로 예측됨: 이탈이 가장 작은 후보 선택 ("
+                           + ", ".join(safety_detail["outside"]) + ")")
+        if safety_detail["uncertain_actions"]:
+            reasons.append("측정값 없음 또는 방향 불명 상태에 작용함 (안전으로 보지 않음): "
+                           + ", ".join(safety_detail["uncertain_actions"]))
+        # several observed/predicted risks pull in different directions: say which were traded
+        conflicts = sorted(set(observed.outside) & set(safety_detail["outside"]) | set(safety_detail["unaddressed"]))
+        if len(observed.outside) > 1 and conflicts:
+            reasons.append("복수 위험 충돌: 관측 이탈 " + ", ".join(sorted(observed.outside))
+                           + " 중 해소되지 않는 것 " + ", ".join(conflicts))
         safety_info = {
             **observed_info,
-            "key": {"predicted_dangers": safety_key[0], "predicted_outside": safety_key[1],
-                    "deviation": safety_key[2], "unaddressed_observed": safety_key[3]},
+            "key": dict(zip(SAFETY_KEY, safety_key)),
             "predicted": safety_detail,
-            "reason": reason,
+            "stages": stages,
+            "tie_break": "objective, then sorted control values",
+            "reason": "; ".join(reasons) if reasons else None,
         }
         self.prev = dict(u)
         return dict(u), {
