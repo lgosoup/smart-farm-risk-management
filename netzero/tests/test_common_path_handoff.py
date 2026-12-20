@@ -128,7 +128,12 @@ def test_batch_rows_mark_shared_runs_and_keep_environments_apart(monkeypatch):
     def fake_episode(facility, controller, **kw):
         calls.append((controller, kw["energy_config"].pv_kwp, bool(kw["scenario_events"])))
         load = 10.0 if controller == "A" else 8.0
-        return SimpleNamespace(metrics={"safety_pass": True, "total_load_kwh": load, "co2e_total_kg": load})
+        info = {"environment": "physical", "controller": {"code": controller, "energy_cost_source": f"src-{controller}"},
+                "config_source": {"crop": {"applied": True, "source": "smartfarm/crop_profile/profiles/basil.json"},
+                                  "improvement": {"applied": False, "reason": "허용하지 않음"}},
+                "base_commit": {"commit": f"c{len(calls)}", "tracked_changes": False}}
+        return SimpleNamespace(metrics={"safety_pass": True, "total_load_kwh": load, "co2e_total_kg": load},
+                               episode_config={"run_info": info})
 
     monkeypatch.setattr(batch, "run_physical_episode", fake_episode)
     rows = batch.group(("jeju", "basil", 1, "evaluation_greenhouse", 60, None))
@@ -140,5 +145,51 @@ def test_batch_rows_mark_shared_runs_and_keep_environments_apart(monkeypatch):
     assert s1 == s2 and all(r["shared_scenarios"] == "S1,S2" for r in normal)
     assert len({r["run_key"] for r in rows}) == len(set(calls))       # one key per distinct run
     assert all(r["safety_minimum_rate"] == 1.0 for r in rows)
+    # the run's own record, not the row label: "ours" rows were made by D
+    assert {r["controller_code"] for r in rows if r["label"].startswith("ours")} == {"D"}
+    assert {r["controller_code"] for r in rows if r["label"].startswith("A")} == {"A"}
+    assert all(r["crop_source"].endswith("basil.json") and r["improvement_applied"] is False for r in rows)
+    assert all(r["energy_cost_source"] == f"src-{r['controller_code']}" for r in rows)
+    assert len({r["base_commit"] for r in rows}) > 1                 # each run's own commit reading
     ours = [r for r in rows if r["label"].startswith("ours")]
     assert all(r["electricity_saving_pct"] == pytest.approx(20.0) for r in ours)
+
+
+def test_base_commit_is_read_for_every_run(monkeypatch):
+    import subprocess
+
+    from netzero import run_info as ri
+
+    answers = iter([("a" * 40, ""), ("a" * 40, " M netzero/x.py"), ("b" * 40, "")])
+    state = {}
+
+    def fake_run(args, **kw):
+        if args[:2] == ["git", "rev-parse"]:
+            state["pair"] = next(answers)
+            out = state["pair"][0]
+        else:
+            out = state["pair"][1]
+        return subprocess.CompletedProcess(args, 0, stdout=out + "\n", stderr="")
+
+    monkeypatch.setattr(ri.subprocess, "run", fake_run)
+    seen = [ri.base_commit() for _ in range(3)]
+    assert seen == [{"commit": "a" * 40, "tracked_changes": False},
+                    {"commit": "a" * 40, "tracked_changes": True},
+                    {"commit": "b" * 40, "tracked_changes": False}]
+
+    def fail(args, **kw):
+        raise OSError("no git")
+
+    monkeypatch.setattr(ri.subprocess, "run", fail)
+    assert ri.base_commit() is None
+
+
+def test_app_marks_results_without_a_record_as_unknown():
+    import netzero_app
+    from netzero.experiment import EpisodeResult
+
+    old = EpisodeResult(facility="f", controller="D", controller_name="d", crop="basil", climate="c",
+                        days=1, seed=0, metrics={})
+    row = netzero_app.run_info_table([old]).iloc[0]
+    assert row["실행 환경"] == "기록 없음" and row["개선 상태"] == "기록 없음"
+    assert row["운영 경로 여부"] == "기록 없음" and row["기준 커밋"] == "확인 불가"

@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import subprocess
 from dataclasses import asdict
-from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Mapping, Optional
 
@@ -36,9 +35,11 @@ OPERATIONAL_NOTE = ("simulation only: the operational path (orchestrator.py -> f
                     "data/crop_config.json and data/improvement_state.json and is not used here")
 
 
-@lru_cache(maxsize=1)
 def base_commit() -> Optional[Dict[str, object]]:
-    """HEAD of the repository and whether tracked files differ from it."""
+    """HEAD of the repository and whether tracked files differ from it, read now.
+
+    Not cached: a long-running screen or batch must not reuse the hash or the
+    modified flag of its first run (a result cache keyed on inputs is separate)."""
     try:
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
                               text=True, timeout=10, check=True).stdout.strip()

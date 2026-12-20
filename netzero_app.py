@@ -124,7 +124,8 @@ def run_info_table(results: Sequence[EpisodeResult]) -> pd.DataFrame:
             "운영 경로 여부": "아님(시뮬레이션)" if info.get("operational_path") is False else "기록 없음",
             "에너지 비용 출처": ctrl.get("energy_cost_source"),
             "작물 설정 출처": crop_layer.get("source"),
-            "개선 상태": "적용" if improvement.get("applied") else f"미적용({improvement.get('reason', '')})",
+            "개선 상태": ("기록 없음" if not improvement else "적용" if improvement.get("applied")
+                       else f"미적용({improvement.get('reason', '')})"),
             "평가 정책": json.dumps(policy, ensure_ascii=False) if isinstance(policy, dict) else policy,
             "기준 커밋": (str(commit.get("commit", ""))[:10] + (" +수정" if commit.get("tracked_changes") else ""))
             if commit else "확인 불가",

@@ -15,7 +15,6 @@ from hydroponic_env.scenarios import ScenarioEvent
 from .experiment import run_physical_episode
 from .facility import load_facility
 from .power import SITES, load_power
-from .run_info import base_commit
 from .safety import DEFAULT_POLICY, SafetyPolicy, add_safety_options
 
 
@@ -52,9 +51,10 @@ def group(job, policy=DEFAULT_POLICY):
             scenario_events=events,
             safety_policy=policy,
         )
-        return result.metrics
+        return result
 
-    baseline = episode("A", normal, ())
+    baseline_run = episode("A", normal, ())
+    baseline = baseline_run.metrics
     essential = sum(
         d.power_w
         for d in load_facility(facility).devices
@@ -65,18 +65,21 @@ def group(job, policy=DEFAULT_POLICY):
         auxiliary_load_w=aux,
     )
     rows = []
-    commit = base_commit() or {}
     for weak, events in [(False, ()), (True, outage)]:
         for power, supply in [("grid", normal), ("pv", solar)]:
-            base = (
-                baseline
+            base_run = (
+                baseline_run
                 if not weak and power == "grid"
                 else episode("A", supply, events)
             )
-            ours = episode("D", supply, events)
+            ours_run = episode("D", supply, events)
+            base, ours = base_run.metrics, ours_run.metrics
             # Normal-grid cross checks are shared between S1 and S2.
             for scenario in ["S3"] if weak else ["S1", "S2"]:
-                for label, m in [("A", base), ("ours", ours)]:
+                for label, m, run in [("A", base, base_run), ("ours", ours, ours_run)]:
+                    info = (getattr(run, "episode_config", None) or {}).get("run_info") or {}
+                    src = info.get("config_source") or {}
+                    commit = info.get("base_commit") or {}
                     primary = (scenario == "S1") == (power == "grid")
                     rows.append(
                         dict(
@@ -88,7 +91,12 @@ def group(job, policy=DEFAULT_POLICY):
                             scenario=scenario,
                             primary=primary,
                             label=f"{label}-{power}",
-                            environment="physical",
+                            environment=info.get("environment"),
+                            # the controller that actually ran (the label "ours" is D)
+                            controller_code=(info.get("controller") or {}).get("code"),
+                            energy_cost_source=(info.get("controller") or {}).get("energy_cost_source"),
+                            crop_source=(src.get("crop") or {}).get("source"),
+                            improvement_applied=(src.get("improvement") or {}).get("applied"),
                             # one simulation run per run_key; S1 and S2 rows on the normal
                             # grid repeat the same runs, so never add them up across scenarios
                             run_key=f"{site}|{crop}|{month or 'year'}|{facility}|{aux}|{power}|"
@@ -97,7 +105,7 @@ def group(job, policy=DEFAULT_POLICY):
                             safety_minimum_rate=policy.minimum_rate,
                             safety_allowed_danger_h=policy.allowed_danger_h,
                             safety_unmet_scope=policy.unmet_scope,
-                            base_commit=commit.get("commit"),
+                            base_commit=commit.get("commit"),  # read when this run was made
                             base_commit_tracked_changes=commit.get("tracked_changes"),
                             grid=grid,
                             basis="CO2" if site == "danang" else "CO2e",
