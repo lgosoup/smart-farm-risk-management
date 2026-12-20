@@ -58,6 +58,19 @@ class Controller:
     label = "?"
     name = "controller"
     model: Optional[LearnedDynamics] = None
+    # failed/unavailable devices reported by the capability set; never commanded
+    unavailable: frozenset = frozenset()
+
+    def set_unavailable(self, device_ids) -> None:
+        self.unavailable = frozenset(device_ids)
+
+    def _safe_idle(self) -> Control:
+        """Idle control with unavailable devices at 0."""
+        u = self.facility.idle_control()
+        for device_id in self.unavailable:
+            if device_id in u:
+                u[device_id] = 0.0
+        return u
 
     @staticmethod
     def _invalid_inputs(obs: Mapping[str, float], required: Sequence[str]) -> List[str]:
@@ -112,15 +125,18 @@ class ThresholdController(Controller):
     def decide(self, obs: Mapping[str, float], ctx: Context) -> Tuple[Control, Dict[str, object]]:
         invalid = self._invalid_inputs(obs, ("water_temperature", "flow_ratio", "EC", "turbidity"))
         if invalid:
-            return self.facility.idle_control(), {"mode": "sensor_invalid", "invalid_inputs": invalid}
+            return self._safe_idle(), {"mode": "sensor_invalid", "invalid_inputs": invalid}
         tg = self.crop.targets
         wt, fr, ec = obs["water_temperature"], obs["flow_ratio"], obs["EC"]
         outdoor = ctx.climate.outdoor_temp(_at(ctx, 0))
-        u = self.facility.idle_control()
+        u = self._safe_idle()
         for d in self.facility.devices:
+            if d.id in self.unavailable:
+                continue
             top = max(d.levels)
             mid = d.levels[len(d.levels) // 2]
-            if "water_temp_down" in d.functions and d.type != "ventilation_fan":
+            # air heaters/coolers serve the water roles indirectly (Device.serves)
+            if d.serves("water_temp_down") and d.type != "ventilation_fan":
                 if wt > tg["water_temperature"] + 1.0:
                     u[d.id] = top
                 elif wt > tg["water_temperature"] + 0.3:
@@ -128,7 +144,7 @@ class ThresholdController(Controller):
             elif d.type == "ventilation_fan":
                 if outdoor < wt - 1.0 and wt > tg["water_temperature"] - 0.5:
                     u[d.id] = top
-            if "water_temp_up" in d.functions:
+            if d.serves("water_temp_up"):
                 # thermostat heating, mirrored from cooling; a fuel heater is backup only
                 backup = d.type == "fuel_heater"
                 if wt < tg["water_temperature"] - (1.5 if backup else 1.0):
@@ -142,7 +158,15 @@ class ThresholdController(Controller):
                 u[d.id] = mid
             if "ec_down" in d.functions and ec > self.crop.optimal_ranges.get("EC", (tg["EC"], tg["EC"]))[1] + 0.05:
                 u[d.id] = mid
-        return u, {"mode": "threshold"}
+        info: Dict[str, object] = {"mode": "threshold"}
+        conflicts = self.facility.exclusive_conflicts(u)
+        if conflicts:
+            # same exclusive group (one outdoor unit) asked to heat and cool: run neither
+            for ids in conflicts.values():
+                for device_id in ids:
+                    u[device_id] = 0.0 if 0.0 in self.facility.device(device_id).levels else self.facility.device(device_id).min_level
+            info["exclusive_conflicts"] = conflicts
+        return u, info
 
 
 # ----------------------------------------------------------------------------
@@ -274,7 +298,7 @@ class FuzzyOptimizer(Controller):
         """Cheapest learned cooling cost (kWh per 1 degC removed) among direct coolers."""
         best = None
         for d in self.facility.devices:
-            if "water_temp_down" not in d.functions or d.unit != "min" or d.power_w <= 0:
+            if not d.serves("water_temp_down") or d.unit != "min" or d.power_w <= 0 or d.id in self.unavailable:
                 continue
             eff = self.model.device_effect("water_temperature", d.id)
             if eff is None or eff >= -1e-5 or any(e.model == "exchange" for e in d.effects):
@@ -324,19 +348,24 @@ class FuzzyOptimizer(Controller):
     def decide(self, obs: Mapping[str, float], ctx: Context) -> Tuple[Control, Dict[str, object]]:
         invalid = self._invalid_inputs(obs, ("water_temperature", "pH", "EC", "flow_ratio", "turbidity"))
         if invalid:
-            u = self.facility.idle_control()
+            u = self._safe_idle()
             self.prev = u
             return u, {"mode": "sensor_invalid", "invalid_inputs": invalid}
         ev_now = self.crop.evaluate(obs)
         if not self.always and not ev_now.is_alert:
-            u = self.facility.idle_control()
+            u = self._safe_idle()
             self.prev = u
             return u, {"mode": "monitor", "risk_now": ev_now.risk_score, "pred_next": self.model.predict(obs, u, ctx.climate.outdoor_temp(_at(ctx, 0)), ctx.climate.sun(_at(ctx, 0)))}
 
         # horizon counts control steps; the k-th prediction uses inputs at _at(ctx, k)
         t, clim, grid = _at(ctx, 0), ctx.climate, ctx.grid
-        idle = self.facility.idle_control()
-        candidates = self.facility.candidates(self.needed_functions(obs))
+        idle = self._safe_idle()
+        candidates = self.facility.candidates(self.needed_functions(obs), self.unavailable)
+        report = dict(self.facility.last_candidate_report)
+        if not candidates:
+            self.prev = idle
+            return idle, {"mode": "no_candidate", "risk_now": ev_now.risk_score, "candidates": report,
+                          "reason": report.get("reason", "후보 없음")}
         plan = self._precool_plan(obs, ctx) if self.precool else None
         x_idle = self.model.predict(obs, idle, clim.outdoor_temp(t), clim.sun(t))["water_temperature"] if plan else None
         scored = []
@@ -389,6 +418,7 @@ class FuzzyOptimizer(Controller):
             "pred_risk": ev1.risk_score,
             "objective": J,
             "n_candidates": len(candidates),
+            "candidates": report,
             "precool": bool(plan),
         }
 

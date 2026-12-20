@@ -169,8 +169,13 @@ class DeviceCapability:
     minimum: Optional[float] = None
     maximum: Optional[float] = None
     limits: Mapping[str, float] = field(default_factory=dict)
+    # devices sharing one group (e.g. heating and cooling of one outdoor unit)
+    # may not run (value > 0) at the same time
+    exclusive_group: Optional[str] = None
 
     def __post_init__(self) -> None:
+        if self.exclusive_group is not None and (not isinstance(self.exclusive_group, str) or not self.exclusive_group):
+            raise ContractValidationError("capability exclusive_group must be a non-empty string")
         if (not isinstance(self.device_id, str) or not self.device_id or not self.functions
                 or any(not isinstance(function, str) or not function for function in self.functions)):
             raise ContractValidationError("capability device_id and functions are required")
@@ -412,6 +417,30 @@ class Controller(Protocol):
     def observe(self, feedback: TransitionFeedback) -> None: ...
 
 
+def exclusive_group_conflicts(
+    commands: Mapping[str, DeviceCommand], capabilities: CapabilitySet
+) -> list[ValidationIssue]:
+    """Error per device when two or more devices of one exclusive group run (value > 0)."""
+    active: dict[str, list[str]] = {}
+    for device_id, command in commands.items():
+        capability = capabilities.devices.get(device_id)
+        if capability is None or capability.exclusive_group is None or command.mode != "set":
+            continue
+        if float(command.value) > 0.0:
+            active.setdefault(capability.exclusive_group, []).append(device_id)
+    issues = []
+    for group, devices in sorted(active.items()):
+        if len(devices) > 1:
+            for device_id in sorted(devices):
+                issues.append(ValidationIssue(
+                    "exclusive_group_conflict",
+                    f"group {group}: {', '.join(sorted(devices))} cannot run together",
+                    "error",
+                    device_id,
+                ))
+    return issues
+
+
 def validate_decision(decision: ControllerDecision, context: DecisionContext) -> ActionValidationResult:
     """Validate IDs/units and materialize declared defaults without hiding issues."""
     if decision.decision_id != context.decision_id:
@@ -469,6 +498,8 @@ def validate_decision(decision: ControllerDecision, context: DecisionContext) ->
             issues.append(ValidationIssue(
                 "safe_default_applied", "omitted command replaced by declared safe default", "info", device_id
             ))
+
+    issues.extend(exclusive_group_conflicts(accepted, context.capabilities))
 
     battery = decision.battery
     if battery is not None and (battery.charge_w > 0 or battery.discharge_w > 0):
@@ -541,6 +572,7 @@ def decision_context_from_dict(data: Mapping[str, object]) -> DecisionContext:
             minimum=value.get("minimum"),
             maximum=value.get("maximum"),
             limits=value.get("limits", {}),
+            exclusive_group=value.get("exclusive_group"),
         )
         for key, value in data["capabilities"]["devices"].items()
     }

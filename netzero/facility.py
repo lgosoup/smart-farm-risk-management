@@ -21,6 +21,8 @@ FACILITIES_DIR = Path(__file__).resolve().parent / "profiles" / "facilities"
 FUNCTIONS: Dict[str, Tuple[Optional[str], int]] = {
     "water_temp_down": ("water_temperature", -1),
     "water_temp_up": ("water_temperature", +1),
+    "air_temp_down": ("air_temperature", -1),
+    "air_temp_up": ("air_temperature", +1),
     "flow_up": ("flow_ratio", +1),
     "ec_up": ("EC", +1),
     "ec_down": ("EC", -1),
@@ -28,6 +30,23 @@ FUNCTIONS: Dict[str, Tuple[Optional[str], int]] = {
     "oxygen_supply": (None, 0),
     "air_exchange": (None, 0),
 }
+
+# A direct role also serves these roles indirectly. Heat put into the air reaches
+# the nutrient solution through air-water heat transfer (water_air_ua in the
+# physical environment), so an air heater is a fallback for "water_temp_up".
+# The size of that indirect effect is the device's learned water_temperature
+# coefficient; it is not a separate actuator.
+INDIRECT_FUNCTIONS: Dict[str, Tuple[str, ...]] = {
+    "air_temp_up": ("water_temp_up",),
+    "air_temp_down": ("water_temp_down",),
+}
+
+# Physical presets whose heat goes into the air (hydroponic_env.config._physical_preset).
+AIR_THERMAL_PRESETS = {"heat_pump_heating", "heat_pump_cooling", "fuel_heater", "electric_heater_air"}
+# Legacy profiles labelled these devices by the water role they were meant for.
+_LEGACY_WATER_TO_AIR = {"water_temp_up": "air_temp_up", "water_temp_down": "air_temp_down"}
+# Device types that share one outdoor unit when the profile names no group.
+_DEFAULT_EXCLUSIVE_TYPES = {"heat_pump": "heat_pump"}
 
 Control = Dict[str, float]
 
@@ -53,6 +72,10 @@ class Device:
     min_level: float = 0.0
     effects: List[Effect] = field(default_factory=list)
     hardware: Dict[str, object] = field(default_factory=dict)
+    exclusive_group: Optional[str] = None
+    # how roles and group were decided: "profile" or the compatibility rule applied
+    role_source: str = "profile"
+    group_source: Optional[str] = None
 
     @classmethod
     def from_dict(cls, d: Mapping[str, object]) -> "Device":
@@ -61,16 +84,31 @@ class Device:
             if isinstance(spec, (int, float)):
                 spec = {"model": "direct", "prior": float(spec)}
             effects.append(Effect(var=str(var), model=str(spec.get("model", "direct")), prior=float(spec.get("prior", 0.0))))
-        unknown = [f for f in d.get("functions", []) if f not in FUNCTIONS]
+        functions = list(d.get("functions", []))
+        unknown = [f for f in functions if f not in FUNCTIONS]
         if unknown:
             raise ValueError(f"device {d.get('id')}: unknown functions {unknown}")
+        # Compatibility: older profiles gave air heaters/coolers the water role they
+        # were used for. Their physical preset heats the air, so the direct role is
+        # the air role; the water role is kept as the indirect one (INDIRECT_FUNCTIONS).
+        role_source = "profile"
+        preset = str(((d.get("physical") or {}) if isinstance(d.get("physical"), Mapping) else {}).get("preset", ""))
+        if preset in AIR_THERMAL_PRESETS and any(f in _LEGACY_WATER_TO_AIR for f in functions):
+            functions = [_LEGACY_WATER_TO_AIR.get(f, f) for f in functions]
+            functions = list(dict.fromkeys(functions))
+            role_source = f"legacy water role -> air role (physical preset {preset})"
+        group = d.get("exclusive_group")
+        group_source = "profile" if group else None
+        if not group and str(d.get("type", "")) in _DEFAULT_EXCLUSIVE_TYPES:
+            group = _DEFAULT_EXCLUSIVE_TYPES[str(d.get("type"))]
+            group_source = "default: one outdoor unit per facility for type heat_pump"
         min_level = float(d.get("min_level", 0.0))
         levels = sorted({float(x) for x in d.get("levels", [0.0]) if float(x) >= min_level} | {min_level})
         return cls(
             id=str(d["id"]),
             name=str(d.get("name", d["id"])),
             type=str(d.get("type", "generic")),
-            functions=list(d.get("functions", [])),
+            functions=functions,
             levels=levels,
             unit=str(d.get("unit", "min")),
             power_w=float(d.get("power_w", 0.0)),
@@ -79,7 +117,22 @@ class Device:
             min_level=min_level,
             effects=effects,
             hardware=dict(d.get("hardware") or {}),
+            exclusive_group=str(group) if group else None,
+            role_source=role_source,
+            group_source=group_source,
         )
+
+    def serves(self, function: str) -> bool:
+        """Direct role, or a role reached indirectly (air heat -> water)."""
+        return function in self.functions or any(
+            function in INDIRECT_FUNCTIONS.get(f, ()) for f in self.functions
+        )
+
+    def roles(self) -> List[str]:
+        out = list(self.functions)
+        for f in self.functions:
+            out.extend(r for r in INDIRECT_FUNCTIONS.get(f, ()) if r not in out)
+        return out
 
     def energy_wh(self, level: float) -> float:
         if level <= 0:
@@ -92,8 +145,9 @@ class Device:
         return {k: v * level for k, v in self.resource_per_unit.items()}
 
     def directions(self) -> Dict[str, int]:
+        """Variable -> sign for direct and indirect roles."""
         out: Dict[str, int] = {}
-        for f in self.functions:
+        for f in self.roles():
             var, sign = FUNCTIONS[f]
             if var is not None:
                 out[var] = sign
@@ -109,6 +163,7 @@ class Facility:
     step_minutes: int = 60
     prior_thermal_coupling: float = 0.1
     raw: Dict[str, object] = field(default_factory=dict, repr=False)
+    last_candidate_report: Dict[str, object] = field(default_factory=dict, repr=False, compare=False)
 
     # ------------------------------------------------------------------
     def device(self, device_id: str) -> Device:
@@ -126,26 +181,60 @@ class Facility:
     def idle_control(self) -> Control:
         return {d.id: d.min_level for d in self.devices}
 
-    def providers(self, function: str) -> List[Device]:
-        return [d for d in self.devices if function in d.functions]
+    def providers(self, function: str, unavailable: Iterable[str] = ()) -> List[Device]:
+        off = set(unavailable)
+        return [d for d in self.devices if d.serves(function) and d.id not in off]
+
+    def exclusive_conflicts(self, control: Mapping[str, float]) -> Dict[str, List[str]]:
+        """Groups in which more than one device runs (level > 0)."""
+        active: Dict[str, List[str]] = {}
+        for d in self.devices:
+            if d.exclusive_group and float(control.get(d.id, d.min_level)) > 0.0:
+                active.setdefault(d.exclusive_group, []).append(d.id)
+        return {g: ids for g, ids in active.items() if len(ids) > 1}
 
     # ------------------------------------------------------------------
-    def candidates(self, needed_functions: Optional[Iterable[str]] = None) -> List[Control]:
-        """Enumerate control candidates.
+    def candidates(
+        self, needed_functions: Optional[Iterable[str]] = None, unavailable: Iterable[str] = ()
+    ) -> List[Control]:
+        """Enumerate physically possible control candidates.
 
-        Devices that perform none of the needed functions stay at their minimum
-        level, which keeps the search space small (function-driven pruning).
-        Passing None enumerates every device.
+        Devices that serve none of the needed functions (directly or indirectly)
+        stay at their minimum level, which keeps the search space small.
+        Passing None enumerates every device. Unavailable (failed) devices are
+        fixed at 0. Combinations that run two devices of one exclusive group
+        (e.g. heating and cooling of one outdoor unit) are removed.
+        What was removed and why is kept in last_candidate_report.
         """
         needed = None if needed_functions is None else set(needed_functions)
+        off = set(unavailable)
         axes: List[Sequence[float]] = []
         for d in self.devices:
-            if needed is None or any(f in needed for f in d.functions):
+            if d.id in off:
+                axes.append([0.0])
+            elif needed is None or any(d.serves(f) for f in needed):
                 axes.append(d.levels)
             else:
                 axes.append([d.min_level])
         ids = [d.id for d in self.devices]
-        return [dict(zip(ids, combo)) for combo in itertools.product(*axes)]
+        out: List[Control] = []
+        removed = 0
+        for combo in itertools.product(*axes):
+            control = dict(zip(ids, combo))
+            if self.exclusive_conflicts(control):
+                removed += 1
+                continue
+            out.append(control)
+        unserved = sorted(f for f in (needed or ()) if not self.providers(f, off))
+        self.last_candidate_report = {
+            "candidates": len(out),
+            "removed_exclusive": removed,
+            "unavailable": sorted(off & {d.id for d in self.devices}),
+            "unserved_functions": unserved,
+        }
+        if not out:
+            self.last_candidate_report["reason"] = "모든 조합이 동시 작동 금지에 걸림"
+        return out
 
     def energy_wh(self, control: Mapping[str, float]) -> float:
         return sum(d.energy_wh(float(control.get(d.id, 0.0))) for d in self.devices)
@@ -205,11 +294,20 @@ def load_facility(name_or_path: str | Path) -> Facility:
     if not p.suffix:
         p = FACILITIES_DIR / f"{name_or_path}.json"
     data = json.loads(p.read_text(encoding="utf-8"))
+    devices = [Device.from_dict(d) for d in data.get("devices", [])]
+    # a group whose members must all run (min_level > 0) can never satisfy exclusivity
+    forced: Dict[str, List[str]] = {}
+    for d in devices:
+        if d.exclusive_group and d.min_level > 0:
+            forced.setdefault(d.exclusive_group, []).append(d.id)
+    bad = {g: ids for g, ids in forced.items() if len(ids) > 1}
+    if bad:
+        raise ValueError(f"facility {p.stem}: exclusive groups with several always-on devices {bad}")
     return Facility(
         facility_id=str(data.get("facility_id", p.stem)),
         name=str(data.get("name", p.stem)),
         description=str(data.get("description", "")),
-        devices=[Device.from_dict(d) for d in data.get("devices", [])],
+        devices=devices,
         step_minutes=int(data.get("step_minutes", 60)),
         prior_thermal_coupling=float(data.get("prior_thermal_coupling", 0.1)),
         raw=data,

@@ -22,6 +22,7 @@ from .contract import (
     BatteryCapability,
     CapabilitySet,
     CommandOutcome,
+    ContractValidationError,
     ControllerDecision,
     DecisionContext,
     DeviceCapability,
@@ -86,6 +87,7 @@ def capabilities_from_facility(
             allowed_values=tuple(sorted(set(float(level) for level in device.levels))),
             minimum=min(device.levels),
             maximum=max(device.levels),
+            exclusive_group=device.exclusive_group,
         )
     return CapabilitySet(devices=devices, battery=battery)
 
@@ -292,15 +294,26 @@ class LegacyControllerAdapter:
     def decide(self, context: DecisionContext) -> ControllerDecision:
         legacy_obs = legacy_observation_values(context.observation)
         legacy_context = self.context_factory(context)
+        unavailable = sorted(
+            device_id for device_id, capability in context.capabilities.devices.items() if not capability.available
+        )
+        if hasattr(self.controller, "set_unavailable"):
+            self.controller.set_unavailable(unavailable)
         control, info = self.controller.decide(legacy_obs, legacy_context)
         commands = {}
         self._native_units = {}
+        dropped = []
         for device_id, value in control.items():
+            if device_id in unavailable:
+                dropped.append(device_id)  # failed device: never commanded
+                continue
             capability = context.capabilities.devices.get(device_id)
             unit = capability.unit if capability is not None else "1"
             self._native_units[device_id] = _to_native_unit(0.0, unit)[1]
             commands[device_id] = DeviceCommand(device_id, "set", float(value), unit)
         self.last_info = info if isinstance(info, Mapping) else {"legacy_info": str(info)}
+        if dropped:
+            self.last_info = {**self.last_info, "unavailable_not_commanded": dropped}
         self._pending = (legacy_obs, dict(control), legacy_context, context.capabilities)
         return ControllerDecision(
             decision_id=context.decision_id,

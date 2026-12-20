@@ -23,6 +23,8 @@ GRID_NAME = "kr_stylized"
 FUNCTION_LABELS = {
     "water_temp_down": "수온 하강",
     "water_temp_up": "수온 상승",
+    "air_temp_down": "기온 하강(수온 간접)",
+    "air_temp_up": "기온 상승(수온 간접)",
     "flow_up": "유량 증가",
     "ec_up": "EC 증가",
     "ec_down": "EC 감소",
