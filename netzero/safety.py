@@ -9,6 +9,10 @@ from hydroponic_env.rootzone import relative_humidity_pct, vapor_pressure_defici
 from .criteria import Criteria, deviation  # noqa: F401  (deviation re-exported)
 
 
+# per-bound statistics, present for every bound in every result row
+STAT_SUFFIXES = ("_hours", "_outside_h", "_missing_h", "_max_deviation", "_longest_h", "_rate")
+
+
 @dataclass(frozen=True)
 class SafetyPolicy:
     minimum_rate: float = 1.0
@@ -77,11 +81,19 @@ class Safety:
         self.danger_lines_missing = sorted(k for k in self.bounds if k not in self.limits
                                            and not (k == "humidity" and "humidity_ge" in self.limits))
         self.diag = defaultdict(float)  # diagnostics without a numeric criterion
+        self.diag["leaf_wet_longest_h"] = 0.0
+        self.diag["humidity_max_pct"] = 0.0
+        # every bound has the same columns in every row (CSV), missing or not
+        for name in self.bounds:
+            for suffix in STAT_SUFFIXES:
+                self.stats[name + suffix] = 0.0
 
     def record(self, name, value, hours):
         if value is None or not math.isfinite(float(value)):
-            # no value: unknown, neither inside nor outside the bounds
+            # no value: unknown, neither inside nor outside the bounds; it breaks a
+            # run of outside hours (the run is not known to continue)
             self.stats[name + "_missing_h"] += hours
+            self.run[name] = 0
             return False
         delta = deviation(value, self.bounds[name])
         self.stats[name + "_hours"] += hours
@@ -170,6 +182,12 @@ class Safety:
         elif unmet > 1e-9:
             failures.add("unmet_load")
         lines = bool(self.danger_lines)
+        # a needed value that was missing: the evaluation is incomplete, so the run
+        # is not a pass and no saving may be recognised from it. Not the same as an
+        # undefined danger line, a partial day's DLI or the inactive day/night bound.
+        incomplete = sorted(k for k in self.bounds if self.stats[k + "_missing_h"] > 0)
+        if incomplete:
+            failures.add("evaluation_incomplete")
         return dict(
             self.stats,
             **{"diag_" + k: v for k, v in self.diag.items()},
@@ -178,6 +196,8 @@ class Safety:
             danger_lines_missing="|".join(self.danger_lines_missing),
             # None = no danger line defined for this crop (not "no danger")
             danger_evaluated=lines,
+            evaluation_complete=not incomplete,
+            evaluation_missing="|".join(incomplete),
             safety_scope="ranges and danger lines" if lines else "ranges only: no danger lines defined",
             dli_unjudged_days=unjudged,
             minimum_rate=policy.minimum_rate,
