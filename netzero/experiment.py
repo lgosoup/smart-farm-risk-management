@@ -523,6 +523,7 @@ def run_physical_episode(
         "device_load_kwh", "total_load_kwh", "grid_import_kwh", "grid_export_kwh", "pv_kwh",
         "pv_self_consumption_kwh", "carbon_kg", "cost", "unmet_load_kwh", "water_in_l",
         "water_out_l", "essential_unmet_kwh", "battery_throughput_kwh", "fuel_kwh", "fuel_co2_kg",
+        "nutrient_ml", "stock_solution_l", "liquid_discharge_l", "vapor_water_out_l",
     )}
     has_fuel = any(item.fuel_efficiency is not None for item in config.equipment)
     do_below_min_steps = do_below_target_steps = water_over_limit_steps = 0
@@ -676,6 +677,9 @@ def run_physical_episode(
         "unmet_load_kwh": totals["unmet_load_kwh"],
         "water_in_l": totals["water_in_l"],
         "water_out_l": totals["water_out_l"],
+        "liquid_discharge_l": totals["liquid_discharge_l"],
+        "vapor_water_out_l": totals["vapor_water_out_l"],
+        "stock_solution_l": totals["stock_solution_l"],
         "battery_throughput_kwh": totals["battery_throughput_kwh"],
         "carbon_intensity_kg_per_kwh": (
             totals["carbon_kg"] / totals["grid_import_kwh"] if totals["grid_import_kwh"] > 0 else None
@@ -691,11 +695,17 @@ def run_physical_episode(
     metrics.update(_scope_and_kpi(  # type: ignore[arg-type]
         totals["carbon_kg"], energy_kwh=totals["device_load_kwh"],
         renewable_kwh=totals["pv_self_consumption_kwh"], total_load_kwh=totals["total_load_kwh"],
-        nutrient_ml=None, drain_water_l=totals["water_out_l"],
+        # nutrient: dosed concentrate volume; drain: liquid discharge only (drain, leak,
+        # overflow), not evaporation/transpiration
+        nutrient_ml=totals["nutrient_ml"], drain_water_l=totals["liquid_discharge_l"],
         heating_fuel_kg=totals["fuel_co2_kg"] if has_fuel else None,
     ))
     if safety:
         metrics.update(safety.metrics(totals["unmet_load_kwh"], totals["essential_unmet_kwh"]))
+    # fixed states are held at their initial value: in_range_rate over them is not a control result
+    support = config.state_support()
+    metrics["fixed_states"] = sorted(k for k, v in support.items() if v == "fixed")  # type: ignore[assignment]
+    metrics["unsupported_states"] = sorted(k for k, v in support.items() if v == "unsupported")  # type: ignore[assignment]
     area = facility.raw.get("cultivation_area_m2")
     load = totals["total_load_kwh"]
     requested = load + totals["unmet_load_kwh"]
@@ -729,6 +739,7 @@ def run_physical_episode(
             "decision_interval_minutes": step_minutes,
             "physics_step_minutes": physics_step_minutes,
             "learning_summary": learning_summary,
+            "state_support": support,
             "parameter_quality": "adapter defaults and legacy priors are assumed unless explicitly configured",
             "config": config_to_dict(config),
             "weather_timeline": [vars(point) for point in scenario.weather],
@@ -803,6 +814,7 @@ def aggregate_physical_results(results: Sequence[EpisodeResult]) -> List[Dict[st
             "environment": "hydroponic_physical",
             "replicates": len(rows),
             "metrics": metric_stats,
+            "fixed_states": rows[0].metrics.get("fixed_states"),
             "paired_vs_A": paired,
         })
     return out

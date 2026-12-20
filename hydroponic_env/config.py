@@ -500,6 +500,33 @@ class EnvironmentConfig:
         full_steps, remainder_s = divmod(interval_s, nominal_s)
         return (nominal_s,) * full_steps + ((remainder_s,) if remainder_s else ())
 
+    def state_support(self) -> Dict[str, str]:
+        """How each reported state is produced in this configuration.
+
+        dynamic: integrated from mass/energy balances; fixed: held at its initial
+        value because no measured coefficient is configured (do not read it as a
+        control result); unsupported: not modelled.
+        """
+        reservoir = self.reservoir
+        ions = bool(reservoir.initial_ions_g or reservoir.source_ions_g_per_l or reservoir.ion_dose_g_per_unit
+                    or self.water_source.ion_concentration_g_per_l)
+        dosing_changes_ions = bool(reservoir.ion_dose_g_per_unit)
+        return {
+            "water_temperature": "dynamic",
+            "air_temperature": "dynamic",
+            "RH": "dynamic",
+            "VPD": "dynamic",
+            "reservoir_volume_l": "dynamic",
+            "flow_ratio": "dynamic",
+            "DO": "dynamic",
+            "ion_mass_g": "dynamic" if ions else "unsupported",
+            "EC": "dynamic" if reservoir.ion_ec_factor_mS_cm_per_g_l else "fixed",
+            "pH": "dynamic" if reservoir.ph_buffer_capacity_meq_l_per_ph is not None else "fixed",
+            "turbidity": "fixed",
+            "nutrient_dose_to_EC": "dynamic" if dosing_changes_ions and reservoir.ion_ec_factor_mS_cm_per_g_l
+            else "unsupported",
+        }
+
     LEGACY_AIR_DRY_MASS_KG = 1000.0
     WATER_HEAT_CAPACITY_J_LK = 4186.0
 
@@ -703,6 +730,7 @@ def config_from_netzero_facility(
     ratio = decision_interval_minutes / facility.step_minutes
     equipment = []
     oxygen_transfer: Dict[str, float] = {}
+    stock_l_per_unit: Dict[str, float] = {}
     res_capacity_l = reservoir.capacity_l if reservoir else 100.0
     for device in facility.devices:
         levels = tuple(sorted({round(level * ratio, 8) for level in device.levels}))
@@ -722,6 +750,10 @@ def config_from_netzero_facility(
             effects["air_exchange_per_hour"] = (
                 device.power_w * 15.0 / volume_m3 if volume_m3 else 0.5
             )
+        if device.resource_per_unit.get("nutrient_ml"):
+            # dosing pump: the concentrate adds volume; its ion content is not measured,
+            # so no ion dose is invented (EC stays fixed unless ions are configured)
+            stock_l_per_unit[device.id] = float(device.resource_per_unit["nutrient_ml"]) / 1000.0
         if "oxygen_supply" in device.functions:
             oxygen_transfer[device.id] = ed.aerator_kla_per_hour(device.power_w, res_capacity_l, aeration_scale)
         if device.type == "circulation_pump":
@@ -751,11 +783,14 @@ def config_from_netzero_facility(
         res = reservoir
         if oxygen_transfer and not res.oxygen_transfer_per_hour_by_equipment:
             res = replace(res, oxygen_transfer_per_hour_by_equipment=oxygen_transfer)
+        if stock_l_per_unit and not res.stock_solution_l_per_unit:
+            res = replace(res, stock_solution_l_per_unit=stock_l_per_unit)
     else:
         res = ReservoirConfig(
             capacity_l=100.0,
             initial_volume_l=100.0,
             oxygen_transfer_per_hour_by_equipment=oxygen_transfer,
+            stock_solution_l_per_unit=stock_l_per_unit,
             parameters={
                 "capacity_l": ParameterValue(100.0, "L", "assumed", "adapter default; replace with tank calibration"),
                 "initial_volume_l": ParameterValue(100.0, "L", "assumed", "adapter default; replace with level reading"),

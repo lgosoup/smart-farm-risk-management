@@ -126,7 +126,8 @@ def advance_rootzone_crop(
 
     # EC is derived only when ion-specific conductivity coefficients are configured.
     ec_factors = config.reservoir.ion_ec_factor_mS_cm_per_g_l
-    if ec_factors:
+    # an empty tank has no concentration: EC keeps its last value (ions stay as residue)
+    if ec_factors and state.reservoir_volume_l > 1e-12:
         ec25 = sum(
             state.ion_mass_g.get(ion, 0.0) / max(state.reservoir_volume_l, 1e-9) * factor
             for ion, factor in ec_factors.items()

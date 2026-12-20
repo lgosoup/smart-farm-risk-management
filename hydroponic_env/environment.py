@@ -216,6 +216,7 @@ class HydroponicEnvironment:
         }
         resource_deltas: Dict[str, float] = {}
         ion_residuals: Dict[str, float] = {}
+        ion_flows: Dict[str, Dict[str, float]] = {}
         water_residual = 0.0
         vapor_residual = 0.0
         pump_ids = self.pump_ids()
@@ -366,41 +367,65 @@ class HydroponicEnvironment:
                 for ion, dose_per_unit in self.config.reservoir.ion_dose_g_per_unit.get(equipment_id, {}).items():
                     ion_additions[ion] = ion_additions.get(ion, 0.0) + dose_per_unit * action_units
 
-            transpiration_demand = transpiration_demand_l_per_hour(state, self.config)
-            base_water_out_l_per_hour = (self.config.reservoir.crop_water_uptake_l_per_hour
-                           + self.config.reservoir.evaporation_l_per_hour
-                           + self.config.reservoir.drain_l_per_hour
-                           + self.config.reservoir.leak_l_per_hour)
-            actual_transpiration = min(
-                transpiration_demand,
-                max(0.0, (old_volume + net_water_addition) / max(hours, 1e-9) - base_water_out_l_per_hour),
-            )
-            water_out_l = (base_water_out_l_per_hour + actual_transpiration) * hours
-            unconstrained_volume = old_volume + net_water_addition - water_out_l
-            overflow = max(0.0, unconstrained_volume - self.config.reservoir.capacity_l)
-            new_volume = min(self.config.reservoir.capacity_l, max(0.0, unconstrained_volume))
-            actual_out_l = min(old_volume + net_water_addition, water_out_l + overflow)
-            water_residual += old_volume + net_water_addition - actual_out_l - new_volume
+            # Water leaves two ways. Vapour-like losses (evaporation, transpiration,
+            # crop water uptake) take pure water and leave ions behind; liquid losses
+            # (drain, leak, overflow) take solution at its concentration. When the tank
+            # cannot supply every loss, all of them are scaled by the same factor.
+            reservoir = self.config.reservoir
+            available_l = old_volume + net_water_addition
+            requested = {
+                "evaporation_l": reservoir.evaporation_l_per_hour * hours,
+                "crop_water_uptake_l": reservoir.crop_water_uptake_l_per_hour * hours,
+                "transpiration_l": transpiration_demand_l_per_hour(state, self.config) * hours,
+                "drain_l": reservoir.drain_l_per_hour * hours,
+                "leak_l": reservoir.leak_l_per_hour * hours,
+            }
+            total_requested = sum(requested.values())
+            supply = min(1.0, available_l / total_requested) if total_requested > 0 else 1.0
+            losses = {key: value * supply for key, value in requested.items()}
+            pure_out_l = losses["evaporation_l"] + losses["crop_water_uptake_l"] + losses["transpiration_l"]
+            liquid_out_l = losses["drain_l"] + losses["leak_l"]
+            actual_transpiration = losses["transpiration_l"] / hours if hours > 0 else 0.0
+            volume_after_losses = max(0.0, available_l - pure_out_l - liquid_out_l)
+            overflow = max(0.0, volume_after_losses - reservoir.capacity_l)
+            new_volume = volume_after_losses - overflow
+            actual_out_l = pure_out_l + liquid_out_l + overflow
+            water_residual += available_l - actual_out_l - new_volume
             overflow_l += overflow
 
-            ion_uptake_rates = dict(self.config.reservoir.ion_uptake_g_per_hour)
+            ion_uptake_rates = dict(reservoir.ion_uptake_g_per_hour)
             if self.config.crop is not None:
+                # per-kg crop uptake x biomass per m2 x cultivation area = whole tank
                 for ion, uptake_per_kg_h in self.config.crop.ion_uptake_g_per_kg_hour.items():
-                    ion_uptake_rates[ion] = ion_uptake_rates.get(ion, 0.0) + uptake_per_kg_h * state.biomass_kg_m2
+                    ion_uptake_rates[ion] = ion_uptake_rates.get(ion, 0.0) + (
+                        uptake_per_kg_h * state.biomass_kg_m2 * self.config.cultivation_area_m2)
             for ion in set(old_ions) | set(ion_additions) | set(ion_uptake_rates):
                 mass_before = old_ions.get(ion, 0.0)
                 added = ion_additions.get(ion, 0.0)
-                concentration = (mass_before + added) / max(old_volume + net_water_addition, 1e-9)
-                removed_by_water = concentration * actual_out_l
-                uptake = min(max(0.0, mass_before + added - removed_by_water),
-                             ion_uptake_rates.get(ion, 0.0) * hours)
-                mass_after = max(0.0, mass_before + added - removed_by_water - uptake)
+                mixed = mass_before + added
+                # drain and leak leave at the mixed concentration; overflow at the
+                # concentration left after all other losses (pure losses concentrate it)
+                liquid_removed = mixed / available_l * liquid_out_l if available_l > 1e-12 else 0.0
+                remaining = mixed - liquid_removed
+                overflow_removed = remaining / volume_after_losses * overflow if volume_after_losses > 1e-12 else 0.0
+                remaining -= overflow_removed
+                uptake = min(max(0.0, remaining), ion_uptake_rates.get(ion, 0.0) * hours) if new_volume > 1e-12 else 0.0
+                mass_after = max(0.0, remaining - uptake)
                 state.ion_mass_g[ion] = mass_after
-                ion_residuals[ion] = ion_residuals.get(ion, 0.0) + mass_before + added - removed_by_water - uptake - mass_after
+                ion_residuals[ion] = ion_residuals.get(ion, 0.0) + (
+                    mass_before + added - liquid_removed - overflow_removed - uptake - mass_after)
+                for key, value in (("in", added), ("out_liquid", liquid_removed + overflow_removed), ("uptake", uptake)):
+                    ion_flows.setdefault(ion, {"in": 0.0, "out_liquid": 0.0, "uptake": 0.0})[key] += value
 
             state.reservoir_volume_l = new_volume
             resource_deltas["water_in_l"] = resource_deltas.get("water_in_l", 0.0) + water_in_l + source_in_l
+            resource_deltas["stock_solution_l"] = resource_deltas.get("stock_solution_l", 0.0) + (
+                net_water_addition - water_in_l - source_in_l)
             resource_deltas["water_out_l"] = resource_deltas.get("water_out_l", 0.0) + actual_out_l
+            for key in ("evaporation_l", "crop_water_uptake_l", "drain_l", "leak_l"):
+                resource_deltas[key] = resource_deltas.get(key, 0.0) + losses[key]
+            resource_deltas["vapor_water_out_l"] = resource_deltas.get("vapor_water_out_l", 0.0) + pure_out_l
+            resource_deltas["liquid_discharge_l"] = resource_deltas.get("liquid_discharge_l", 0.0) + liquid_out_l + overflow
             resource_deltas["overflow_l"] = overflow_l
 
             self._advance_physics(active_weather, outputs, equipment, dt_seconds)
@@ -458,6 +483,11 @@ class HydroponicEnvironment:
                     if (protected_seconds > 0 or state.pump_protected) else None,
                 },
                 "ion_balance_residual_g": ion_residuals,
+                "ion_flows_g": ion_flows,
+                "dry_residue_g": (
+                    {ion: mass for ion, mass in state.ion_mass_g.items() if mass > 0}
+                    if state.reservoir_volume_l <= 1e-12 else {}
+                ),
                 "unknown_action_ids": unknown,
                 "substeps": substeps,
                 "overflow_l": overflow_l,
