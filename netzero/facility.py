@@ -217,14 +217,38 @@ class Facility:
             else:
                 axes.append([d.min_level])
         ids = [d.id for d in self.devices]
+        groups = [d.exclusive_group for d in self.devices]
         out: List[Control] = []
+        # depth-first in device order = itertools.product order; a partial assignment that
+        # already runs two devices of one group is cut with everything below it, and the
+        # cut combinations are still counted in removed_exclusive
+        tail = [1] * (len(axes) + 1)
+        for i in range(len(axes) - 1, -1, -1):
+            tail[i] = tail[i + 1] * len(axes[i])
         removed = 0
-        for combo in itertools.product(*axes):
-            control = dict(zip(ids, combo))
-            if self.exclusive_conflicts(control):
-                removed += 1
-                continue
-            out.append(control)
+        combo: List[float] = []
+        running: Dict[str, int] = {}
+
+        def walk(i: int) -> None:
+            nonlocal removed
+            if i == len(axes):
+                out.append(dict(zip(ids, combo)))
+                return
+            group = groups[i]
+            for level in axes[i]:
+                on = group is not None and float(level) > 0.0
+                if on and running.get(group, 0) >= 1:
+                    removed += tail[i + 1]
+                    continue
+                if on:
+                    running[group] = running.get(group, 0) + 1
+                combo.append(level)
+                walk(i + 1)
+                combo.pop()
+                if on:
+                    running[group] -= 1
+
+        walk(0)
         unserved = sorted(f for f in (needed or ()) if not self.providers(f, off))
         self.last_candidate_report = {
             "candidates": len(out),

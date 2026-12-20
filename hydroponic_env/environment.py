@@ -540,6 +540,15 @@ class HydroponicEnvironment:
                 key: getattr(state, key) - value for key, value in state_before.items()
             },
         }
+        if self.record_trace:
+            self._append_trace(state, observation, info)
+        return StepResult(observation, terminated, truncated, info)
+
+    # Evaluation trace (truth-bearing). Set record_trace = False when nobody reads it:
+    # the per-step deep copy is then skipped entirely.
+    record_trace: bool = True
+
+    def _append_trace(self, state, observation, info) -> None:
         self.trace.append({
             "episode_step": self.step_count,
             "state": state.as_evaluation_dict(),
@@ -550,11 +559,15 @@ class HydroponicEnvironment:
             },
             **copy.deepcopy(info),
         })
-        return StepResult(observation, terminated, truncated, info)
 
     def evaluation_trace(self):
         """Return a copy of truth-bearing trace; do not pass it to a controller."""
         return copy.deepcopy(self.trace)
+
+    def latest_evaluation_record(self) -> Optional[dict]:
+        """A copy of the newest trace row only (evaluation_trace()[-1] without copying
+        the whole history every step). None when nothing was recorded."""
+        return copy.deepcopy(self.trace[-1]) if self.trace else None
 
     def _roll_local_day(self) -> Optional[dict]:
         """Close the daily light total at local midnight. A day the run did not

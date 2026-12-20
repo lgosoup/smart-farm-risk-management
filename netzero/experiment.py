@@ -61,8 +61,7 @@ class _IssuedWeatherView:
         self.steps_per_hour = 60 // decision_interval_minutes
         self.forecasts = {
             row.valid_at_step: row.weather
-            for row in scenario.forecasts
-            if row.issued_at_step == step
+            for row in scenario.forecasts_issued_at(step)
         }
 
     def _at_hour(self, hour: float):
@@ -95,8 +94,8 @@ class _IssuedGridView:
         self.steps_per_hour = 60 // decision_interval_minutes
         self.forecasts = {
             row.valid_at_step: row.grid
-            for row in scenario.forecasts
-            if row.issued_at_step == step and row.grid is not None
+            for row in scenario.forecasts_issued_at(step)
+            if row.grid is not None
         }
 
     def _at_hour(self, hour: float):
@@ -495,6 +494,8 @@ def run_physical_episode(
         physics_step_minutes=physics_step_minutes,
         environment_config=config,
     )
+    # nobody reads the evaluation trace when with_trace is off: skip its per-step copy
+    adapter.environment.record_trace = with_trace
     controller = make_controller(controller_label, adapter.facility, crop_model)
     if hasattr(controller, "set_energy_estimator"):
         # public specification only: the configured equipment and energy system,
@@ -672,7 +673,7 @@ def run_physical_episode(
             "events": [event.kind for event in active_events],
         })
         if with_trace:
-            trace_row = adapter.environment.evaluation_trace()[-1]
+            trace_row = adapter.environment.latest_evaluation_record()
             trace_row["learning"] = learning
             trace_row["exogenous"] = {
                 "weather": vars(scenario.weather_at(step)),

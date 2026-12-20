@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import cached_property
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Sequence
@@ -74,6 +75,17 @@ class WeatherGridScenario:
 
     def events_at(self, step: int) -> tuple[ScenarioEvent, ...]:
         return tuple(event for event in self.events if event.active_at(step))
+
+    @cached_property
+    def _forecasts_by_issue(self) -> dict:
+        index: dict = {}
+        for record in self.forecasts:
+            index.setdefault(record.issued_at_step, []).append(record)
+        return {step: tuple(rows) for step, rows in index.items()}
+
+    def forecasts_issued_at(self, step: int) -> tuple[ForecastRecord, ...]:
+        """Records issued exactly at this step, in their original order (indexed once)."""
+        return self._forecasts_by_issue.get(step, ())
 
     def forecasts_available(self, current_step: int) -> tuple[ForecastRecord, ...]:
         """Only return forecasts already issued by the current decision step."""

@@ -203,8 +203,8 @@ def forecast_bundle_at(scenario: WeatherGridScenario, step: int) -> ForecastBund
         source=scenario.scenario_id,
     )
     records = []
-    for record in scenario.forecasts:
-        if record.issued_at_step != step or record.valid_at_step <= step:
+    for record in scenario.forecasts_issued_at(step):
+        if record.valid_at_step <= step:
             continue
         records.append(ForecastPoint(
             issued_at=record.issued_at,
