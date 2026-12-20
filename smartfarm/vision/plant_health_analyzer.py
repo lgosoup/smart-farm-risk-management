@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from datetime import date, timedelta
 from pathlib import Path
@@ -153,8 +154,9 @@ def compute_vision_reward(
 
     if today_path is None:
         return None
-    # an image taken before the change being judged says nothing about it
-    if not_before is not None and today_path.stat().st_mtime < not_before:
+    # an image taken before the change being judged says nothing about it; the change
+    # time has whole seconds, so an image in the same second may predate it
+    if not_before is not None and math.floor(today_path.stat().st_mtime) <= math.floor(not_before):
         return None
 
     try:

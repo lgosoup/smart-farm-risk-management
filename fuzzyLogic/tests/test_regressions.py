@@ -324,3 +324,56 @@ def test_vision_image_older_than_the_change_is_not_used(tmp_path):
     assert details["source"] == "heuristic"
     # fewer alarms is a proxy, not growth
     assert details["growth_evidence"] is False and "not a growth measure" in details["basis"]
+
+
+def test_packet_in_the_same_second_as_the_change_is_not_used_until_a_later_one_arrives(tmp_path):
+    """08 seq31: 적용과 같은 초의 패킷은 적용 전일 수 있다. 그것만 있으면 대기, 다음 초 패킷만 보상."""
+    from improvement.run_cycle import run_improvement_cycle
+
+    applied = (datetime.now().astimezone() - timedelta(minutes=5)).replace(microsecond=0)
+
+    def pkt(ts, key, risk):
+        return {"inputs": {"timestamp": ts.isoformat(timespec="seconds")}, "action_key": key,
+                "risk": {"risk_score": risk}}
+
+    before = [pkt(applied - timedelta(seconds=i + 1), "위험", 80.0) for i in range(10)]
+    same_second = [pkt(applied, "위험", 80.0)]
+    hp, sp = _improvement_files(tmp_path, applied, before + same_second)
+    kw = dict(state_path=str(sp), history_packets_path=str(hp), use_llm_gate=False,
+              vision_capture_dir=str(tmp_path / "no_vision"))
+    out = run_improvement_cycle(**kw)
+    assert out["reward_updated"] is False and out["decision"] == "HOLD"
+    assert json.loads(sp.read_text(encoding="utf-8"))["pending"]["action_id"] == "W_R6_UP"
+
+    later = [pkt(applied + timedelta(seconds=1 + i), "안정", 20.0) for i in range(9)] + \
+            [pkt(applied + timedelta(seconds=10), "위험", 20.0)]
+    with hp.open("a", encoding="utf-8") as f:
+        f.write("\n".join(json.dumps(r, ensure_ascii=False) for r in later) + "\n")
+    out = run_improvement_cycle(**kw)
+    assert out["reward_updated"] is True
+    # only the 10 later packets: 1 alarm in 10 (the same-second alarm is not counted)
+    assert out["reward_details"]["n_packets"] == 10
+    assert out["reward_details"]["alarm_rate"] == pytest.approx(0.1)
+
+
+def test_vision_image_in_the_same_second_as_the_change_is_not_used(tmp_path, monkeypatch):
+    import os
+
+    from improvement.reward import _import_vision
+
+    compute_vision_reward = _import_vision()
+    import smartfarm.vision.plant_health_analyzer as analyzer
+
+    # the image is not analysed here: any image that passes the time check scores 0.5
+    monkeypatch.setattr(analyzer, "compute_plant_health_score", lambda path, d: (0.5, {}))
+    captures = tmp_path / "captures"
+    captures.mkdir()
+    image = captures / f"{datetime.now():%Y%m%d}.jpg"
+    image.write_bytes(b"not read: same second as the change")
+    applied = datetime.now().astimezone().replace(microsecond=0) - timedelta(minutes=1)
+    same = applied.timestamp() + 0.7                       # later within the same second
+    os.utime(image, (same, same))
+    assert compute_vision_reward(str(captures), not_before=applied.timestamp()) is None
+    later = applied.timestamp() + 1.0                      # the next second: after the change
+    os.utime(image, (later, later))
+    assert compute_vision_reward(str(captures), not_before=applied.timestamp())[1]["source"] == "vision"

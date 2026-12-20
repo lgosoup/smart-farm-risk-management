@@ -38,7 +38,11 @@ def _read_jsonl_tail(path: str, n: int) -> List[Dict[str, Any]]:
 
 
 def _packets_since(packets: List[Dict[str, Any]], since_iso: Any) -> List[Dict[str, Any]]:
-    """packet['inputs']['timestamp'] >= since_iso 인 패킷만 반환. 시각을 해석할 수 없으면 빈 리스트."""
+    """적용 뒤임이 확실한 패킷만 반환: 초 단위로 since_iso보다 늦은 것.
+
+    applied_at(state.now_iso)과 패킷 시각(main)이 모두 초 단위라, 적용과 같은 초의
+    패킷은 적용 전에 만들어졌을 수 있다. 그래서 같은 초는 뺀다.
+    시각을 해석할 수 없으면 빈 리스트."""
     if not isinstance(since_iso, str):
         return []
     try:
@@ -55,7 +59,7 @@ def _packets_since(packets: List[Dict[str, Any]], since_iso: Any) -> List[Dict[s
             t = datetime.fromisoformat(ts)
             if (t.tzinfo is None) != (since.tzinfo is None):
                 continue
-            if t >= since:
+            if t.replace(microsecond=0) > since.replace(microsecond=0):
                 out.append(p)
         except ValueError:
             continue
