@@ -124,9 +124,13 @@ def test_light_aggregates_are_kept_without_the_trace():
 def test_forecast_records_are_summarised_when_the_trace_is_off():
     on, off, again = _run(True), _run(False), _run(False)
     full = on.episode_config["forecast_records"]
-    brief = off.episode_config["forecast_records"]
-    assert isinstance(full, list) and brief["count"] == len(full)
-    assert brief["sha256"] == again.episode_config["forecast_records"]["sha256"]
+    brief = off.episode_config["forecast_records_summary"]
+    assert isinstance(full, list) and len(full) > 0
+    assert off.episode_config["forecast_records"] == []          # 꺼도 목록 타입 유지
+    assert brief["omitted"] is True and brief["count"] == len(full)
+    assert on.episode_config["forecast_records_summary"]["omitted"] is False
+    assert brief["sha256"] == again.episode_config["forecast_records_summary"]["sha256"] \
+        == on.episode_config["forecast_records_summary"]["sha256"]
     assert off.episode_config["weather_timeline"] == on.episode_config["weather_timeline"]
     size_off = len(json.dumps(off.episode_config, default=str))
     size_on = len(json.dumps(on.episode_config, default=str))
@@ -135,3 +139,30 @@ def test_forecast_records_are_summarised_when_the_trace_is_off():
     assert list(off.to_dict(with_series=False)) == [
         "facility", "controller", "controller_name", "crop", "climate", "days", "seed", "metrics",
         "learned_coefficients", "runtime_sec", "environment", "episode_config"]
+
+
+# ---------------------------------------------------------------------------
+# seq 68 반려: learning_input은 실제로 학습한 값(구동기 지연·미갱신 반영)
+def test_learning_input_is_what_the_model_learned_not_the_merged_command():
+    result = _run(True)
+    rows = result.environment_trace
+    checked_lag = False
+    for row in rows:
+        learning, control = row["learning"], row["control"]
+        if learning.get("updated"):
+            assert control["learning_input"] == learning["inputs"]
+            for device, value in control["learning_input"].items():
+                req = control["requested"].get(device)
+                if req is not None and abs(req - value) > 1e-9:
+                    checked_lag = True      # 지연 때 요청(병합 지령)과 다르다
+        else:
+            assert control["learning_input"] is None
+    assert checked_lag
+
+
+def test_learning_input_is_none_when_the_transition_was_not_learned():
+    from netzero.experiment import _control_record
+    rec = _control_record({}, {"updated": False, "reason": "실제 출력 없음", "inputs": {"fan": 1.0}}, {}, {})
+    assert rec["learning_input"] is None
+    rec = _control_record({}, {"updated": True, "inputs": {"fan": 0.4}}, {}, {})
+    assert rec["learning_input"] == {"fan": 0.4}

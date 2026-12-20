@@ -302,7 +302,7 @@ class _DecisionSummary:
                 "unavailable_not_commanded": self.unavailable_not_commanded}
 
 
-def _control_record(commands, applied, decision_info, controller_observation) -> Dict[str, object]:
+def _control_record(commands, learning, decision_info, controller_observation) -> Dict[str, object]:
     """One trace row's control part (only built when the trace is on): what the
     controller asked for, what the environment allowed, what the devices actually
     did, why, and how the controller chose (its own info, including the reasons)."""
@@ -313,15 +313,20 @@ def _control_record(commands, applied, decision_info, controller_observation) ->
         actual[device_id] = outcome.actual_output
         if outcome.reasons:
             reasons[device_id] = list(outcome.reasons)
+    # what the model actually learned from (the adapter's record of the actual outputs),
+    # None when this transition was not learned from (e.g. an actual output was missing)
+    inputs = learning.get("inputs") if learning.get("updated") else None
     return {"requested": requested, "allowed": allowed, "actual": actual, "reasons": reasons,
-            "learning_input": dict(applied), "selection": decision_info,
+            "learning_input": dict(inputs) if isinstance(inputs, Mapping) else None,
+            "selection": decision_info,
             "controller_observation": dict(controller_observation)}
 
 
 def _scenario_records(scenario, *, full: bool) -> Dict[str, object]:
-    """The weather timeline and the forecast records. With the trace off only their
-    size and a digest are kept: the forecast records alone are ~1 MB per simulated
-    day (every issue time x horizon) and grow with the run length."""
+    """The weather timeline and the forecast records. With the trace off the records
+    list is left empty (same type) and forecast_records_summary keeps their size and
+    a digest: the records alone are ~1 MB per simulated day (every issue time x
+    horizon) and grow with the run length. With the trace on both are kept."""
     import hashlib
 
     weather = [vars(point) for point in scenario.weather]
@@ -331,8 +336,7 @@ def _scenario_records(scenario, *, full: bool) -> Dict[str, object]:
          "weather": vars(row.weather), "grid": vars(row.grid) if row.grid else None}
         for row in scenario.forecasts
     ] if full else None
-    if full:
-        return {"weather_timeline": weather, "forecast_records": forecasts}
+    summary_only = not full
 
     def digest(rows) -> str:
         h = hashlib.sha256()
@@ -342,8 +346,9 @@ def _scenario_records(scenario, *, full: bool) -> Dict[str, object]:
 
     return {
         "weather_timeline": weather,
-        "forecast_records": {
-            "omitted": "with_trace=False (size and digest only)",
+        "forecast_records": forecasts if full else [],
+        "forecast_records_summary": {
+            "omitted": summary_only,
             "count": len(scenario.forecasts),
             "sha256": digest((r.issued_at_step, r.valid_at_step, r.issued_at, r.valid_time,
                               sorted(vars(r.weather).items()),
@@ -861,7 +866,7 @@ def run_physical_episode(
             trace_row = adapter.environment.latest_evaluation_record(deep=False)
             trace_row["learning"] = learning
             trace_row["control"] = _control_record(
-                transition.feedback.commands, control, decision_info,
+                transition.feedback.commands, learning, decision_info,
                 legacy_observation_values(observation_frame))
             trace_row["exogenous"] = {
                 "weather": vars(scenario.weather_at(step)),
