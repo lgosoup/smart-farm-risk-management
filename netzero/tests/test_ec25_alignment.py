@@ -148,3 +148,51 @@ def test_real_path_initial_and_next_observation_and_evaluation_use_ec25(monkeypa
     row = result.environment_trace[0]["observation"]
     assert "ec_basis=solution_temperature" in row["source"]["EC"]
     assert result.metrics["temperature_only_states"] is not None
+
+
+# ---------------------------------------------------------------------------
+# seq 52 반려
+def test_state_support_marks_an_ec25_sensor_over_fixed_ec_as_fixed():
+    cfg = config_from_netzero_facility(load_facility("evaluation_greenhouse"))
+    assert not cfg.reservoir.ion_ec_factor_mS_cm_per_g_l            # 고정 EC25
+    assert cfg.state_support()["EC_sensor"] == "temperature_only"
+    assert replace(cfg, sensor_ec_basis="ec25").state_support()["EC_sensor"] == "fixed"
+
+
+def _frame(tag, ec=1.0, water=20.0):
+    return ObservationFrame("d", "2023-07-01T12:00:00+09:00", {
+        "EC": SignalObservation(ec, "mS/cm", True, 0.0, 0.01, tag),
+        "water_temperature": SignalObservation(water, "Cel", True, 0.0, 0.1, "simulated_sensor"),
+    })
+
+
+@pytest.mark.parametrize("tag", [
+    "simulated_sensor;ec_basis=solution_temperature",                  # 계수 누락
+    "simulated_sensor;ec_basis=solution_temperature;ec_alpha=nan",
+    "simulated_sensor;ec_basis=solution_temperature;ec_alpha=inf",
+    "simulated_sensor;ec_basis=solution_temperature;ec_alpha=-0.01",
+    "simulated_sensor;ec_basis=solution_temperature;ec_alpha=abc",
+    "simulated_sensor;ec_basis=ec20;ec_alpha=0.019",                   # 미지 기준
+])
+def test_bad_or_unknown_tags_make_ec_invalid_not_compensated(tag):
+    ec = ec25_signal(_frame(tag))
+    assert ec is not None and not ec.valid
+    view = legacy_observation_values(_frame(tag))
+    assert not view.valid_mask["EC"]
+    assert readings_from_observation(view)["EC"] is None
+
+
+def test_derived_signal_is_not_converted_again():
+    first = ec25_signal(_frame("simulated_sensor;ec_basis=solution_temperature;ec_alpha=0.02"))
+    assert "ec_basis=solution_temperature" not in first.source
+    again = ObservationFrame("d", "2023-07-01T12:00:00+09:00", {
+        "EC": first, "water_temperature": SignalObservation(20.0, "Cel", True, 0.0, 0.1, "simulated_sensor")})
+    assert ec25_signal(again) is None
+    assert legacy_observation_values(again)["EC"] == pytest.approx(first.value)
+
+
+def test_reservoir_coefficient_must_be_finite_and_non_negative():
+    cfg = config_from_netzero_facility(load_facility("evaluation_greenhouse"))
+    for bad in (float("nan"), float("inf"), -0.01):
+        with pytest.raises(ValueError):
+            replace(cfg.reservoir, ec_temperature_coefficient_per_c=bad)

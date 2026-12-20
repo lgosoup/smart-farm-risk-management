@@ -144,21 +144,38 @@ def _source_tags(source: str) -> Dict[str, str]:
 
 
 def ec25_signal(frame: ObservationFrame) -> Optional[SignalObservation]:
-    """EC at 25 degC for the controller (step 14), or None when no conversion applies.
+    """EC at 25 degC for the controller (step 14), or None when the reading is used as is.
 
-    A raw EC reading tagged ec_basis=solution_temperature is converted with the
-    observed water temperature and the public coefficient alpha:
-        EC25 = EC_raw / (1 + alpha * (T_observed - 25)).
-    A reading tagged ec_basis=ec25 (the sensor compensates) or without a tag (legacy
-    VirtualFarm, already on the model basis) is used as is: never converted twice.
-    With no valid water temperature the result is marked invalid, not assumed."""
+    The EC source carries its basis as tags (environment._observe):
+      no ec_basis tag            legacy (VirtualFarm, model basis): used as is -> None
+      ec_basis=ec25              the sensor already compensates: used as is -> None
+      ec_basis=solution_temperature with a finite alpha >= 0:
+                                 EC25 = EC_raw / (1 + alpha * (T_observed - 25))
+      anything else (unknown basis, alpha missing / not finite / negative):
+                                 an invalid EC: never guessed as compensated
+    With no valid water temperature (alpha > 0) the result is invalid, not assumed.
+    The derived signal's source is tagged ec_basis=ec25, so it is never converted again."""
     raw = frame.signals.get("EC")
     if raw is None:
         return None
     tags = _source_tags(raw.source)
-    if tags.get("ec_basis") != "solution_temperature":
+    basis = tags.get("ec_basis")
+    if basis is None or basis == "ec25":
         return None
-    alpha = float(tags.get("ec_alpha", "0") or 0.0)
+    origin = str(raw.source).split(";", 1)[0]
+    alpha: Optional[float] = None
+    if basis == "solution_temperature":
+        try:
+            alpha = float(tags["ec_alpha"])
+        except (KeyError, ValueError):
+            alpha = None
+        if alpha is not None and not (math.isfinite(alpha) and alpha >= 0):
+            alpha = None
+    if alpha is None:
+        reason = "unknown ec_basis" if basis != "solution_temperature" else "missing or invalid ec_alpha"
+        return SignalObservation(value=raw.value, unit=raw.unit, valid=False, age_seconds=raw.age_seconds,
+                                 uncertainty=raw.uncertainty,
+                                 source=f"derived:EC25 not possible ({reason}) from {origin};ec_basis=ec25")
     temp = frame.signals.get("water_temperature")
     temp_value = temp.value if temp is not None else None
     factor = 1.0 + alpha * ((temp_value if temp_value is not None else 25.0) - 25.0)
@@ -171,7 +188,7 @@ def ec25_signal(frame: ObservationFrame) -> Optional[SignalObservation]:
         valid=valid,
         age_seconds=max(raw.age_seconds, temp.age_seconds if temp is not None and alpha else 0.0),
         uncertainty=(raw.uncertainty / factor if raw.uncertainty is not None and factor > 0 else raw.uncertainty),
-        source=f"derived:EC25 from {raw.source} and water_temperature",
+        source=f"derived:EC25 from {origin} and water_temperature (alpha={alpha});ec_basis=ec25",
     )
 
 

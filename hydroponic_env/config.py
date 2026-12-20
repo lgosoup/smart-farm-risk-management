@@ -186,8 +186,8 @@ class ReservoirConfig:
             raise ValueError("reservoir uptake and evaporation rates must be non-negative")
         if self.ph_buffer_capacity_meq_l_per_ph is not None and self.ph_buffer_capacity_meq_l_per_ph <= 0:
             raise ValueError("reservoir.ph_buffer_capacity_meq_l_per_ph must be positive")
-        if self.ec_temperature_coefficient_per_c < 0:
-            raise ValueError("reservoir.ec_temperature_coefficient_per_c must be non-negative")
+        if not (math.isfinite(self.ec_temperature_coefficient_per_c) and self.ec_temperature_coefficient_per_c >= 0):
+            raise ValueError("reservoir.ec_temperature_coefficient_per_c must be finite and non-negative")
         if self.initial_do_mg_l < 0 or self.oxygen_demand_mg_l_per_hour_per_kg_m2 < 0:
             raise ValueError("reservoir dissolved oxygen parameters must be non-negative")
         previous_level = previous_volume = None
@@ -535,7 +535,11 @@ class EnvironmentConfig:
             "ion_mass_g": "dynamic" if ions else "unsupported",
             "EC25": "dynamic" if ec25_dynamic else "fixed",
             "EC_sensor": "dynamic" if ec25_dynamic else (
-                "temperature_only" if reservoir.ec_temperature_coefficient_per_c > 0 else "fixed"),
+                # only a raw (solution-temperature) sensor moves with water temperature;
+                # a sensor that reports EC25 shows the fixed value as it is
+                "temperature_only"
+                if reservoir.ec_temperature_coefficient_per_c > 0 and self.sensor_ec_basis == "solution_temperature"
+                else "fixed"),
             "pH": "dynamic" if reservoir.ph_buffer_capacity_meq_l_per_ph is not None else "fixed",
             "turbidity": "fixed",
             # a dose changes EC only through ions that have a conductivity coefficient
