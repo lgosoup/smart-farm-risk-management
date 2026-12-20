@@ -69,6 +69,7 @@ class Safety:
         self.run = defaultdict(float)
         self.failures = set()
         self.wet = self.good = self.today = self.hours = 0
+        self.day_hours = 0  # hours of the local day not closed yet
 
     def record(self, name, value, hours):
         delta = deviation(value, self.bounds[name])
@@ -108,6 +109,7 @@ class Safety:
         ok = [self.record(k, v, hours) for k, v in readings.items()]
         self.today += hours if all(ok) else 0
         self.hours += hours
+        self.day_hours += hours
         # Concurrent hazards count once. A failed daily light limit covers the day.
         if self.active:
             self.today_danger_h += hours
@@ -130,6 +132,7 @@ class Safety:
             self.danger_h += self.today_danger_h
         self.active.discard("dli")
         self.today = self.today_danger_h = 0
+        self.day_hours = 0
 
     def metrics(self, unmet, essential=0.0):
         policy = self.policy
@@ -141,6 +144,11 @@ class Safety:
             if rate is not None and rate < policy.minimum_rate:
                 failures.add("outside_" + k)
         danger = self.danger_h + self.today_danger_h
+        # a day still open at the end is partial: its DLI is not judged, its other
+        # hours count like those of a closed partial day (read only, no double count)
+        open_day = self.day_hours > 0
+        good = self.good + (self.today if open_day else 0)
+        unjudged = self.stats["dli_unjudged_days"] + (1 if open_day else 0)
         if danger > policy.allowed_danger_h:
             failures.update(self.failures)
         if policy.unmet_scope == "essential":
@@ -150,7 +158,8 @@ class Safety:
             failures.add("unmet_load")
         return dict(
             self.stats,
-            numeric_in_range_rate=self.good / self.hours,
+            numeric_in_range_rate=good / self.hours,
+            dli_unjudged_days=unjudged,
             minimum_rate=policy.minimum_rate,
             allowed_danger_h=policy.allowed_danger_h,
             unmet_scope=policy.unmet_scope,

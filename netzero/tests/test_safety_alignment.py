@@ -262,7 +262,44 @@ def test_physical_episode_starting_before_midnight_closes_a_partial_day():
         hourly_weather=[WeatherPoint(timestamp=(start + timedelta(hours=h)).isoformat()) for h in range(24)],
     )
     m = result.metrics
-    # 23:00-24:00 closes at local midnight as a 1-hour day and is not judged as a whole day;
-    # the next day (00:00-23:00) is still open when the run ends
-    assert m["dli_unjudged_days"] == 1
+    # 23:00-24:00 closes at local midnight as a 1-hour day, and the next day (00:00-23:00)
+    # is still open when the run ends: two partial days, neither judged as a whole day
+    assert m["dli_unjudged_days"] == 2
     assert m["dli_hours"] == 0
+
+
+# ---------------------------------------------------------------------------
+# seq 23 반려: 끝에 열린 부분일의 정상 시간도 비율에 넣는다
+def _normal_state():
+    from hydroponic_env.rootzone import humidity_ratio_from_rh
+
+    return SimpleNamespace(air_temperature_c=20.0, air_humidity_ratio_kg_kg=humidity_ratio_from_rh(20.0, 65.0, 101.325),
+                           canopy_temperature_c=20.0, dissolved_oxygen_mg_l=7.0, daily_dli_mol_m2=14.0)
+
+
+NORMAL = {"water_temperature": 24.0, "pH": 5.8, "EC": 1.3, "flow_ratio": 1.02, "turbidity": 0.2}
+
+
+def test_normal_day_starting_at_23_is_fully_in_range():
+    safety = Safety(BASIL)
+    state = _normal_state()
+    safety.step(state, NORMAL, 101.325, False, False, 1.0)        # 23:00-24:00
+    safety.close_day(14.0, complete=False)                          # partial first day
+    for _ in range(23):                                             # 00:00-23:00, open at the end
+        safety.step(state, NORMAL, 101.325, False, False, 1.0)
+    m = safety.metrics(0.0)
+    assert m["numeric_in_range_rate"] == pytest.approx(1.0)
+    assert m["dli_unjudged_days"] == 2
+    assert m["dli_hours"] == 0
+    assert safety.metrics(0.0) == m                                 # reading metrics does not add twice
+
+
+def test_complete_day_result_is_unchanged():
+    safety = Safety(BASIL)
+    state = _normal_state()
+    for _ in range(24):
+        safety.step(state, NORMAL, 101.325, False, False, 1.0)
+    safety.close_day(14.0, complete=True)
+    m = safety.metrics(0.0)
+    assert m["numeric_in_range_rate"] == pytest.approx(1.0)
+    assert m["dli_unjudged_days"] == 0 and m["dli_hours"] == 24 and m["dli_outside_h"] == 0
