@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / ".groot-local" / "turns.sqlite3"
 BRANCH = "feature/groot-netzero-2023"
-LAST = 10
+MILESTONES = (10, 20)
 
 
 def git(*args):
@@ -38,8 +38,10 @@ def change(db, action, seq, note, head, clean):
             row[k] for k in ("task", "role", "base", "retries")
         )
         if role == "done":
-            raise ValueError("Roadmap complete.")
-        if action == "pause" and not role.startswith("paused"):
+            if action != "extend" or task != MILESTONES[0] or not clean:
+                raise ValueError("Roadmap complete or tracked changes pending.")
+            task, role, base, retries = task + 1, "claude", head, 0
+        elif action == "pause" and not role.startswith("paused"):
             role = "paused-" + role
         elif action == "resume" and role.startswith("paused-"):
             if head != row["head"]:
@@ -54,8 +56,9 @@ def change(db, action, seq, note, head, clean):
             if not clean or head != row["head"]:
                 raise ValueError("Review no longer matches HEAD.")
             if action == "approve":
-                role = "done" if task == LAST else "claude"
-                task = min(task + 1, LAST)
+                role = "done" if task in MILESTONES else "claude"
+                if role != "done":
+                    task += 1
                 retries, base = 0, head
             else:
                 retries += 1
@@ -79,6 +82,7 @@ def main():
             "history",
             "wait",
             "start",
+            "extend",
             "submit",
             "approve",
             "revise",
@@ -149,7 +153,7 @@ def main():
                 p.error("Unexpected branch")
             head = git("rev-parse", "HEAD")
             clean = not git("status", "--porcelain", "--untracked-files=no")
-            if act == "submit" and row:
+            if act in ("submit", "extend") and row:
                 git("merge-base", "--is-ancestor", row["head"], head)
             row = change(db, act, int(args.arg or "-1"), args.note or "", head, clean)
         print(json.dumps(dict(row), ensure_ascii=False) if row else "NOT_STARTED")

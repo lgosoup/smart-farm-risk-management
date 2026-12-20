@@ -63,6 +63,19 @@ def test_turns(tmp_path, monkeypatch):
         assert end["role"] == "done"
         with pytest.raises(ValueError):
             relay.change(db, "start", end["seq"], "restart", "10", True)
+        db.rollback()
+        with pytest.raises(ValueError):
+            relay.change(db, "extend", end["seq"], "dirty", "plan", False)
+        db.rollback()
+        extension = relay.change(db, "extend", end["seq"], "next", "plan", True)
+        assert (extension["task"], extension["role"], extension["base"]) == (11, "claude", "plan")
+        for task in range(11, 21):
+            seq = relay.state(db)["seq"]
+            relay.change(db, "submit", seq, "work", str(task), True)
+            end = relay.change(db, "approve", seq + 1, "ok", str(task), True)
+        assert (end["task"], end["role"]) == (20, "done")
+        with pytest.raises(ValueError):
+            relay.change(db, "extend", end["seq"], "again", "20", True)
 
 
 def test_waiter_receives_handoff(tmp_path):

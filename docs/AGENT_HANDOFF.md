@@ -61,3 +61,9 @@ py -3.10 tools/relay.py wait claude --seconds 300
 - 전체 이력을 다른 세션에 복사할 필요는 없다. 현재 상태가 기준이고 [진행상황](개발_진행상황.md)은 사람이 읽는 안내다.
 
 훅 형식 참고 — [Codex Hooks](https://developers.openai.com/codex/hooks/) · [Claude Code Hooks](https://code.claude.com/docs/en/hooks)
+
+## 11~20 후속 검토
+
+10 승인 시 기존 기록은 done으로 보존한다. 사용자가 후속 진행을 지시했을 때만 계획 담당이 깨끗한 브랜치에서 1회 `py -3.10 tools/relay.py extend N "11 시작"`을 실행한다. N은 10 승인 seq이다. 11의 기준은 후속 명세 커밋이다. 이미 11 이상이면 status로 이어간다. 20 승인 시 종료한다.
+
+기존 역할을 유지한다. [로드맵](개발_로드맵.md)의 11~20과 현재 번호 명세를 따른다. 추가 시뮬레이션은 팀원이 맡는다. 고정 관측·합성 표본·계약 테스트를 직렬로 실행한다.
