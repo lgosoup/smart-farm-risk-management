@@ -377,6 +377,192 @@ def _apply_rule_weight_overrides(cfg: Dict[str, object], overrides: Dict[str, ob
             cur[k] = float(v)
 
 
+# ---------------------------------------------------------------------------
+# 공통 설정 해석기 (운영 경로 load_config와 netzero 평가가 함께 쓴다)
+#
+# 층 순서는 고정이다: 기본값 → 명시한 작물 → 명시적으로 허용한 개선값.
+# resolve_config 자체는 파일을 읽지 않는다. 운영 파일(data/crop_config.json,
+# data/improvement_state.json)을 읽는 것은 load_config뿐이다.
+# 결과 cfg["_provenance"]에 층별 적용 여부·출처·미적용 이유·무시한 키를 남긴다.
+# ---------------------------------------------------------------------------
+
+# 작물 프로필의 이름 붙은 규칙 가중치 → 규칙 ID
+# (smartfarm/fuzzy_config/fuzzy_config_manager.py의 변환과 같은 표)
+RULE_WEIGHT_ALIASES: Dict[str, str] = {
+    "R6_high_temp_low_flow": "R6",
+    "R7_high_ec_low_flow": "R7",
+    "R8_low_flow_turbidity": "R8",
+    "R9_high_ec_flow_border": "R9",
+}
+
+_MEMBERSHIP_KEYS = ("water_temperature", "pH", "flow_ratio", "turbidity", "air_temperature", "humidity")
+
+
+def _membership_var(cfg: Dict[str, object], key: str):
+    variables = cfg.get("variables") or {}
+    if key in _MEMBERSHIP_KEYS:
+        return variables.get(key)
+    if key in ("EC_water", "EC_hydro"):
+        ec = variables.get("EC")
+        return ec.get(key[3:]) if isinstance(ec, dict) else None
+    return None
+
+
+def _points_ok(pts, expected_len: int) -> bool:
+    return (
+        isinstance(pts, list)
+        and len(pts) == expected_len
+        and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in pts)
+        and all(float(a) <= float(b) for a, b in zip(pts, pts[1:]))
+    )
+
+
+def _ignored_override_keys(cfg: Dict[str, object], overrides: object) -> List[str]:
+    """_apply_*_overrides가 조용히 무시하는 항목을 이유와 함께 나열한다(적용 동작은 바꾸지 않는다)."""
+    if not isinstance(overrides, dict):
+        return [f"overrides: dict가 아님({type(overrides).__name__})"]
+    out: List[str] = []
+    for top in overrides:
+        if top not in ("memberships", "rule_weights"):
+            out.append(f"{top}: 알 수 없는 항목")
+    mem = overrides.get("memberships")
+    if mem is not None and not isinstance(mem, dict):
+        out.append("memberships: dict가 아님")
+    for var_key, labels in (mem.items() if isinstance(mem, dict) else []):
+        var = _membership_var(cfg, var_key)
+        if var is None:
+            out.append(f"memberships.{var_key}: 알 수 없는 변수")
+            continue
+        if not isinstance(labels, dict):
+            out.append(f"memberships.{var_key}: dict가 아님")
+            continue
+        shapes = {s.label: s for s in var.shapes}
+        for lbl, pts in labels.items():
+            if lbl not in shapes:
+                out.append(f"memberships.{var_key}.{lbl}: 알 수 없는 소속함수")
+            elif not _points_ok(pts, len(shapes[lbl].points)):
+                out.append(f"memberships.{var_key}.{lbl}: 점 개수·순서·형식 오류")
+    rw = overrides.get("rule_weights")
+    if rw is not None and not isinstance(rw, dict):
+        out.append("rule_weights: dict가 아님")
+    cur = cfg.get("rule_weights") or {}
+    for rid, w in (rw.items() if isinstance(rw, dict) else []):
+        if rid not in cur:
+            out.append(f"rule_weights.{rid}: 알 수 없는 규칙")
+        elif not isinstance(w, (int, float)) or isinstance(w, bool):
+            out.append(f"rule_weights.{rid}: 숫자가 아님")
+    return out
+
+
+def crop_layer_from_profile(profile: Dict[str, object]) -> Dict[str, object]:
+    """작물 프로필(smartfarm/crop_profile/profiles/*.json)을 crop_config.json 형식의 작물 층으로 바꾼다.
+
+    ec_mode 우선순위는 운영 변환(FuzzyConfigManager)과 같다:
+    profile.ec_mode → control_targets.ec_mode → cultivation_mode → "water".
+    알 수 없는 규칙 이름은 버리지 않고 그대로 넘겨 해석기가 무시 이유를 기록하게 한다.
+    """
+    targets = profile.get("control_targets") or {}
+    targets = targets if isinstance(targets, dict) else {}
+    fuzzy_params = profile.get("fuzzy_params") or {}
+    memberships = {
+        k: {lbl: pts for lbl, pts in v.items() if isinstance(pts, list)}
+        for k, v in (fuzzy_params.items() if isinstance(fuzzy_params, dict) else [])
+        if isinstance(v, dict)
+    }
+    rule_weights_raw = profile.get("rule_weights") or {}
+    rule_weights: Dict[str, object] = {}
+    for k, w in (rule_weights_raw.items() if isinstance(rule_weights_raw, dict) else []):
+        rule_weights[RULE_WEIGHT_ALIASES.get(str(k), str(k))] = w
+    layer: Dict[str, object] = {
+        "crop": profile.get("crop", "unknown"),
+        "ec_mode": str(
+            profile.get("ec_mode") or targets.get("ec_mode") or profile.get("cultivation_mode") or "water"
+        ),
+        "control_targets": dict(targets),
+        "overrides": {"memberships": memberships, "rule_weights": rule_weights},
+    }
+    if isinstance(profile.get("improvement_limits"), dict):
+        layer["improvement_limits"] = profile["improvement_limits"]
+    return layer
+
+
+def resolve_config(
+    crop: Dict[str, object] | None = None,
+    improvement: Dict[str, object] | None = None,
+    *,
+    allow_improvement: bool = False,
+    crop_source: str = "explicit",
+    improvement_source: str = "explicit",
+) -> Dict[str, object]:
+    """기본값 → 작물 층 → 개선 층 순서로 새 설정을 만든다. 파일은 읽지 않는다.
+
+    crop: crop_config.json 형식 dict(crop_layer_from_profile 결과 포함). None이면 작물 층 없음.
+    improvement: improvement_state.json 형식 dict. allow_improvement=True일 때만 적용한다.
+      개선 상태에 "crop"이 있고 작물 층과 다르면 적용하지 않는다.
+    """
+    cfg = copy.deepcopy(default_config())
+    layers: List[Dict[str, object]] = [{"layer": "default", "applied": True, "source": "default_config"}]
+
+    crop_name = None
+    if crop is None:
+        layers.append({"layer": "crop", "applied": False, "source": None, "reason": "작물을 지정하지 않음"})
+    elif not isinstance(crop, dict):
+        layers.append({"layer": "crop", "applied": False, "source": crop_source,
+                       "reason": f"dict가 아님({type(crop).__name__})"})
+    else:
+        ov = crop.get("overrides", {}) or {}
+        ignored = _ignored_override_keys(cfg, ov)
+        if isinstance(ov, dict):
+            _apply_membership_overrides(cfg, ov)
+            _apply_rule_weight_overrides(cfg, ov)
+        if "ec_mode" in crop:
+            cfg["ec_mode_active"] = crop["ec_mode"]
+        if "control_targets" in crop:
+            cfg["control_targets"] = crop["control_targets"]
+        if "improvement_limits" in crop:
+            imp_cfg = cfg.get("improvement") or {}
+            imp_cfg["membership_delta_cap"] = crop["improvement_limits"]
+            cfg["improvement"] = imp_cfg
+        crop_name = crop.get("crop", "unknown")
+        cfg["_crop_loaded"] = crop_name
+        layers.append({"layer": "crop", "applied": True, "source": crop_source,
+                       "crop": crop_name, "ignored": ignored})
+
+    if not allow_improvement:
+        reason = "허용하지 않음" if improvement is not None else "허용하지 않음(개선 상태 없음)"
+        layers.append({"layer": "improvement", "applied": False, "source": None, "reason": reason})
+    elif improvement is None:
+        layers.append({"layer": "improvement", "applied": False, "source": improvement_source,
+                       "reason": "개선 상태 없음"})
+    elif not isinstance(improvement, dict):
+        layers.append({"layer": "improvement", "applied": False, "source": improvement_source,
+                       "reason": f"dict가 아님({type(improvement).__name__})"})
+    elif improvement.get("crop") is not None and crop_name is not None and improvement["crop"] != crop_name:
+        layers.append({"layer": "improvement", "applied": False, "source": improvement_source,
+                       "reason": f"작물 불일치(개선 상태 {improvement['crop']} ≠ 작물 {crop_name})"})
+    else:
+        ov = improvement.get("overrides", {}) or {}
+        ignored = _ignored_override_keys(cfg, ov)
+        if isinstance(ov, dict):
+            _apply_membership_overrides(cfg, ov)
+            _apply_rule_weight_overrides(cfg, ov)
+        layers.append({"layer": "improvement", "applied": True, "source": improvement_source,
+                       "ignored": ignored})
+
+    cfg["_provenance"] = {"order": ["default", "crop", "improvement"], "layers": layers}
+    return cfg
+
+
+def _read_json_layer(path: Path) -> Tuple[object, str | None]:
+    """(내용, 미적용 이유). 파일이 없거나 읽기 실패면 내용은 None."""
+    if not path.exists():
+        return None, "파일 없음"
+    try:
+        return json.loads(path.read_text(encoding="utf-8")), None
+    except Exception as e:  # 운영 경로는 손상된 파일로 멈추지 않는다(기존 동작)
+        return None, f"읽기 실패({type(e).__name__})"
+
+
 def load_config(
     state_path: str | None = None,
     crop_config_path: str | None = None,
@@ -384,50 +570,40 @@ def load_config(
     apply_state: bool = True,
 ) -> Dict[str, object]:
     """
-    Load baseline config, then apply crop profile overrides, then improvement overrides.
+    운영 경로 설정. 운영 파일을 읽어 resolve_config에 넘긴다.
 
     Layer order: base → crop_config.json → improvement_state.json
     apply_state=False 이면 improvement_state.json 층을 건너뛴다
     (개선 루프가 누적 변경 한도를 '작물 기준값' 대비로 계산할 때 사용).
+    파일이 없거나 손상되면 그 층만 건너뛰고 이유를 cfg["_provenance"]에 남긴다.
     """
     base = default_config()
     imp = base.get("improvement") if isinstance(base.get("improvement"), dict) else {}
     sp = state_path or str((imp or {}).get("state_path", DEFAULT_STATE_PATH))
     cp = crop_config_path or CROP_CONFIG_PATH
 
-    cfg = copy.deepcopy(base)
+    crop_data, crop_reason = _read_json_layer(Path(cp))
+    if crop_data is not None and not isinstance(crop_data, dict):
+        crop_data, crop_reason = None, f"dict가 아님({type(crop_data).__name__})"
 
-    # Layer 1: Crop profile overrides
-    crop_p = Path(cp)
-    if crop_p.exists():
-        try:
-            crop_data = json.loads(crop_p.read_text(encoding="utf-8"))
-            if isinstance(crop_data, dict):
-                ov = crop_data.get("overrides", {}) or {}
-                _apply_membership_overrides(cfg, ov)
-                _apply_rule_weight_overrides(cfg, ov)
-                if "ec_mode" in crop_data:
-                    cfg["ec_mode_active"] = crop_data["ec_mode"]
-                if "control_targets" in crop_data:
-                    cfg["control_targets"] = crop_data["control_targets"]
-                if "improvement_limits" in crop_data:
-                    imp_cfg = cfg.get("improvement") or {}
-                    imp_cfg["membership_delta_cap"] = crop_data["improvement_limits"]
-                    cfg["improvement"] = imp_cfg
-                cfg["_crop_loaded"] = crop_data.get("crop", "unknown")
-        except Exception:
-            pass
+    state_data, state_reason = (None, None)
+    if apply_state:
+        state_data, state_reason = _read_json_layer(Path(sp))
+        if state_data is not None and not isinstance(state_data, dict):
+            state_data, state_reason = None, f"dict가 아님({type(state_data).__name__})"
 
-    # Layer 2: UCB1 bandit improvement overrides
-    p = Path(sp)
-    if apply_state and p.exists():
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                ov = data.get("overrides", {}) or {}
-                _apply_membership_overrides(cfg, ov)
-                _apply_rule_weight_overrides(cfg, ov)
-        except Exception:
-            pass
-
+    cfg = resolve_config(
+        crop_data,
+        state_data,
+        allow_improvement=apply_state and state_data is not None,
+        crop_source=str(cp),
+        improvement_source=str(sp),
+    )
+    layers = cfg["_provenance"]["layers"]
+    if crop_reason:
+        layers[1].update({"source": str(cp), "reason": crop_reason})
+    if not apply_state:
+        layers[2].update({"reason": "apply_state=False"})
+    elif state_reason:
+        layers[2].update({"source": str(sp), "reason": state_reason})
     return cfg

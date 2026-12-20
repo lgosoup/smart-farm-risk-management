@@ -1,7 +1,10 @@
 """Crop-specific fuzzy evaluation built on fuzzyLogic.
 
-The crop profile is applied in memory (no read/write of data/crop_config.json),
-so simulations never touch the live system state.
+Settings come from fuzzyLogic.config.resolve_config in the fixed order
+default → explicit crop profile → explicitly passed improvement state.
+The crop profile is applied in memory (no read/write of data/crop_config.json
+or data/improvement_state.json), so simulations never touch the live system state.
+See docs/설정_출처와_실행_경로.md for how this differs from the operational path.
 """
 from __future__ import annotations
 
@@ -42,7 +45,16 @@ class Evaluation:
 class CropModel:
     """Fuzzy risk model for one crop: R_t = F(x_t; phi)."""
 
-    def __init__(self, crop: str = "basil", profiles_dir: Path = PROFILES_DIR) -> None:
+    def __init__(
+        self,
+        crop: str = "basil",
+        profiles_dir: Path = PROFILES_DIR,
+        *,
+        improvement: Optional[Mapping[str, object]] = None,
+        improvement_source: str = "explicit",
+    ) -> None:
+        """improvement: improvement_state.json 형식 dict. 넘긴 경우에만 개선 층을 적용한다.
+        운영 파일(data/crop_config.json, data/improvement_state.json)은 읽지 않는다."""
         profile_path = Path(profiles_dir) / f"{crop}.json"
         if not profile_path.exists():
             raise FileNotFoundError(f"crop profile not found: {profile_path}")
@@ -50,20 +62,18 @@ class CropModel:
         self.crop = str(self.profile.get("crop", crop))
         self.crop_ko = str(self.profile.get("crop_ko", ""))
 
-        cfg = copy.deepcopy(_fz_config.default_config())
-        overrides = {
-            "memberships": {
-                k: {lbl: pts for lbl, pts in v.items() if isinstance(pts, list)}
-                for k, v in (self.profile.get("fuzzy_params") or {}).items()
-                if isinstance(v, dict)
-            },
-            "rule_weights": {},
-        }
-        _fz_config._apply_membership_overrides(cfg, overrides)
-        self.cfg = cfg
+        layer = _fz_config.crop_layer_from_profile(self.profile)
+        self.cfg = _fz_config.resolve_config(
+            layer,
+            copy.deepcopy(dict(improvement)) if improvement is not None else None,
+            allow_improvement=improvement is not None,
+            crop_source=str(profile_path),
+            improvement_source=improvement_source,
+        )
+        self.provenance = self.cfg["_provenance"]
 
         targets = dict(self.profile.get("control_targets") or {})
-        self.ec_mode = str(targets.get("ec_mode") or self.profile.get("cultivation_mode") or "water")
+        self.ec_mode = str(layer["ec_mode"])
         self.targets: Dict[str, float] = {
             "water_temperature": float(targets.get("target_water_temp", 20.0)),
             "pH": float(targets.get("target_ph", 6.3)),
