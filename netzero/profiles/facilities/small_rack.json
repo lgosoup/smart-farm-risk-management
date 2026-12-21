@@ -1,13 +1,13 @@
 {
   "facility_id": "small_rack",
-  "name": "소형 수경 랙 (기존 아두이노 구성)",
-  "description": "기존 저장소의 하드웨어(D5~D12)를 그대로 옮긴 구성. 펠티어 2개를 냉각펌프·팬 보호 시퀀스와 함께 하나의 냉각 장치로 다룬다.",
+  "name": "Small hydroponic rack (existing Arduino setup)",
+  "description": "Carries over the repository's existing D5-D12 hardware. The two Peltier modules, cooling pump, and fan protection sequence are modeled as one cooling device.",
   "step_minutes": 60,
   "prior_thermal_coupling": 0.10,
   "devices": [
     {
       "id": "peltier_bank",
-      "name": "펠티어 냉각 (펠티어 2 + 냉각펌프 + 냉각팬 2)",
+      "name": "Peltier cooling (2 modules, cooling pump, 2 fans)",
       "type": "peltier_cooler",
       "functions": ["water_temp_down"],
       "unit": "min",
@@ -22,7 +22,7 @@
     },
     {
       "id": "main_pump",
-      "name": "메인 순환펌프",
+      "name": "Main circulation pump",
       "type": "circulation_pump",
       "functions": ["flow_up", "turbidity_down"],
       "unit": "min",
@@ -36,7 +36,7 @@
     },
     {
       "id": "oxygen_pump",
-      "name": "산소펌프",
+      "name": "Oxygen pump",
       "type": "aerator",
       "functions": ["oxygen_supply"],
       "unit": "min",
@@ -47,7 +47,7 @@
     },
     {
       "id": "vent_fan",
-      "name": "환풍기",
+      "name": "Ventilation fan",
       "type": "ventilation_fan",
       "functions": ["air_exchange", "water_temp_down"],
       "unit": "min",
@@ -58,7 +58,7 @@
     },
     {
       "id": "nutrient_doser",
-      "name": "양액 공급 펌프",
+      "name": "Nutrient solution pump",
       "type": "dosing_pump",
       "functions": ["ec_up"],
       "unit": "ml",
@@ -70,7 +70,7 @@
     },
     {
       "id": "fresh_water_valve",
-      "name": "급수 밸브 (희석)",
+      "name": "Water valve (dilution)",
       "type": "fresh_water_valve",
       "functions": ["ec_down"],
       "unit": "L",
@@ -78,7 +78,7 @@
       "energy_wh_per_unit": 0.1,
       "resource_per_unit": {"water_l": 1.0},
       "effects": {"EC": {"model": "dilution", "prior": -0.015}},
-      "hardware": {"pins": {}, "note": "기존 아두이노 구성에 없는 추가 장치"}
+      "hardware": {"pins": {}, "note": "Additional device not present in the existing Arduino setup"}
     }
   ],
   "simulator_truth": {

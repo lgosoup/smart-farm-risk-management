@@ -2,14 +2,19 @@ from __future__ import annotations
 
 from typing import Dict, Iterable, List, Sequence
 
+try:
+    from .labels import normalize_risk_label
+except ImportError:  # modules are also run with fuzzyLogic as the working directory
+    from labels import normalize_risk_label
 
-VERY_STABLE = "\ub9e4\uc6b0\uc548\uc815"
-STABLE = "\uc548\uc815"
-BOUNDARY = "\uacbd\uacc4"
-CAUTION = "\uc8fc\uc758"
-WARNING = "\uacbd\uace0"
-DANGER = "\uc704\ud5d8"
-EMERGENCY = "\uae34\uae09"
+
+VERY_STABLE = "Very Stable"
+STABLE = "Stable"
+BOUNDARY = "Watch"
+CAUTION = "Caution"
+WARNING = "Warning"
+DANGER = "Danger"
+EMERGENCY = "Emergency"
 
 
 def _round4(value: object) -> object:
@@ -75,8 +80,7 @@ def _build_recommendations(
                 scenario_notes.append(f"Single-step spike detected on {var}.")
             checklist.append(f"Verify whether the {var} change is real or caused by sensor noise.")
 
-    # 플래그 이름은 fuzzify.compute_timeseries_flags가 만드는 형식(TS_<종류>_<변수명>_...)과 같아야 한다.
-    # 예전 변수명(T, FR) 기준 접두사로 비교해 해당 안내가 한 번도 나오지 않던 문제 수정.
+    # Flag prefixes must match the TS_<kind>_<variable> format from compute_timeseries_flags.
     for flag in timeseries_flags:
         if flag.startswith("TS_PERSIST_water_temperature_HIGH"):
             scenario_notes.append("High water temperature has persisted across recent samples.")
@@ -140,12 +144,13 @@ def _resolve_packet_risk_label(
     fired_rules: Sequence[Dict[str, object]],
     aggregated_label_peaks: Dict[str, float],
 ) -> str:
+    inferred_risk_label = normalize_risk_label(inferred_risk_label)
     if inferred_risk_label != WARNING:
         return inferred_risk_label
 
     strong_danger_rules = 0
     for row in fired_rules:
-        if row.get("conclusion_label") == DANGER and float(row.get("firing_strength", 0.0)) >= 0.2:
+        if normalize_risk_label(row.get("conclusion_label")) == DANGER and float(row.get("firing_strength", 0.0)) >= 0.2:
             strong_danger_rules += 1
 
     danger_peak = float(aggregated_label_peaks.get(DANGER, 0.0))
@@ -161,6 +166,7 @@ def _resolve_action_key(
 ) -> str:
     if not isinstance(risk_label, str) or not risk_label:
         return BOUNDARY
+    risk_label = normalize_risk_label(risk_label)
 
     action_key = risk_label
     if not isinstance(alert_policy, dict) or not alert_policy.get("enabled"):
@@ -170,8 +176,8 @@ def _resolve_action_key(
     if not isinstance(danger_cfg, dict):
         return action_key
 
-    label = danger_cfg.get("label")
-    escalated = danger_cfg.get("escalated_action_key")
+    label = normalize_risk_label(danger_cfg.get("label"))
+    escalated = normalize_risk_label(danger_cfg.get("escalated_action_key"))
     count = int(danger_cfg.get("count", 0))
     if not isinstance(label, str) or not isinstance(escalated, str) or count <= 1:
         return action_key
@@ -181,7 +187,7 @@ def _resolve_action_key(
 
     consecutive = 1
     for previous in reversed(list(recent_risk_labels)):
-        if previous == label:
+        if normalize_risk_label(previous) == label:
             consecutive += 1
         else:
             break

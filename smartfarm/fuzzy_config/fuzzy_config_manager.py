@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from fuzzyLogic.labels import normalize_label
+
 
 FUZZY_LOGIC_DIR = Path(__file__).parent.parent.parent / "fuzzyLogic"
 _DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
@@ -245,8 +247,7 @@ class FuzzyConfigManager:
         """
         Convert profile fuzzy_params format to config override format.
 
-        Input:  {"water_temperature": {"안정(최적)": [19,20,25,26]}, "EC_hydro": {...}}
-        Output: {"water_temperature": {"안정(최적)": [19,20,25,26]}, "EC_hydro": {...}}
+        Input and output use canonical English membership labels.
 
         (memberships dict is used directly inside the "memberships" key of overrides)
         """
@@ -255,7 +256,7 @@ class FuzzyConfigManager:
         for var_key, labels in fuzzy_params.items():
             if isinstance(labels, dict):
                 result[var_key] = {
-                    lbl: pts for lbl, pts in labels.items()
+                    normalize_label(lbl): pts for lbl, pts in labels.items()
                     if isinstance(pts, list)
                 }
         return result

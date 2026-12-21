@@ -27,10 +27,11 @@ from control.scoring import (
     calculate_weak_reduction_penalty,
 )
 from control.utils import now_iso, risk_label, risk_value, round_numeric_dict
+from labels import normalize_risk_label
 
 
 def should_optimize(packet: Dict[str, object]) -> bool:
-    return packet.get("action_key") in {WARNING, DANGER, EMERGENCY}
+    return normalize_risk_label(packet.get("action_key")) in {WARNING, DANGER, EMERGENCY}
 
 
 def evaluate_candidate(

@@ -1,9 +1,9 @@
 {
   "grid_id": "vn_annual_2024",
-  "name": "베트남 전력망 (2024 연간 평균 배출계수)",
+  "name": "Vietnam grid (2024 annual average emissions factor)",
   "kind": "annual_constant",
   "source": "11232/BNNMT-BĐKH (2026-09-30), 2024 annual grid factor, CO2 basis",
-  "note": "[공개 자료] 연간 평균 상수 계수. 24시간 모두 같은 값이라 부하를 다른 시간대로 옮겨도 전력 탄소는 바뀌지 않는다. 요금 자료가 아직 없어 price_krw_per_kwh가 없고, 비용은 '제외'로 보고된다.",
+  "note": "[Public data] Constant annual average. The value is the same for all 24 hours, so shifting load does not change electricity-related carbon emissions. Tariff data is unavailable; cost is excluded.",
   "emission_factor_kg_per_kwh": [
     0.6187,
     0.6187,

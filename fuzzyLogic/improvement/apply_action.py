@@ -3,6 +3,10 @@ from __future__ import annotations
 from typing import Any, Dict, List, Tuple
 
 from .types import Action
+try:
+    from ..labels import normalize_label
+except ImportError:  # improvement modules may be imported from fuzzyLogic directly
+    from labels import normalize_label
 
 
 def _get_var_shapes(cfg: Dict[str, object], var_key: str):
@@ -84,6 +88,7 @@ def apply_action_to_state(
             return {"ok": False, "reason": "invalid membership action"}
 
         var_key = action.var_key
+        shape_label = normalize_label(action.shape_label)
         # 한도 키: 변수명 그대로(water_temperature, flow_ratio …), EC_water/EC_hydro 는 "EC".
         # (예전 split("_")[0]는 "water_temperature" → "water" 처럼 잘못된 키를 먼저 찾았다)
         cap_key = "EC" if var_key.startswith("EC_") else var_key
@@ -98,7 +103,7 @@ def apply_action_to_state(
 
         base_points = None
         for s in shapes:
-            if getattr(s, "label", None) == action.shape_label:
+            if getattr(s, "label", None) == shape_label:
                 base_points = list(getattr(s, "points", ()))
                 break
         if not base_points:
@@ -110,7 +115,7 @@ def apply_action_to_state(
             var_map = {}
             mem_ov[var_key] = var_map
 
-        cur_pts = var_map.get(action.shape_label)
+        cur_pts = var_map.get(shape_label)
         if isinstance(cur_pts, list) and all(isinstance(x, (int, float)) for x in cur_pts):
             pts = [float(x) for x in cur_pts]
         else:
@@ -129,7 +134,7 @@ def apply_action_to_state(
             ref_pts = None
             if isinstance(ref_shapes, list):
                 for s in ref_shapes:
-                    if getattr(s, "label", None) == action.shape_label:
+                    if getattr(s, "label", None) == shape_label:
                         ref_pts = list(getattr(s, "points", ()))
                         break
             if ref_pts and idx < len(ref_pts):
@@ -141,12 +146,12 @@ def apply_action_to_state(
 
         pts[idx] = new_val
         pts = _clamp_monotonic(pts, idx)
-        var_map[action.shape_label] = pts
+        var_map[shape_label] = pts
         return {
             "ok": True,
             "type": "membership_points",
             "var_key": var_key,
-            "shape_label": action.shape_label,
+            "shape_label": shape_label,
             "point_index": idx,
             "before": before,
             "after": pts[idx],

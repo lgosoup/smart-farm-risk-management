@@ -20,7 +20,7 @@ class FuzzyParamConverter:
 
     ``raw_growth_params`` keys (all optional):
         - ``air_temp_optimal``   : [min_C, max_C] or None
-        - ``water_temp_optimal`` : [min_C, max_C] or None  (수온 우선, 없으면 공기 온도 사용)
+        - ``water_temp_optimal`` : [min_C, max_C] or None (preferred over air temperature)
         - ``ph_optimal``         : [min_pH, max_pH] or None
         - ``ec_vegetative``      : [min_mS, max_mS] or None
 
@@ -33,17 +33,17 @@ class FuzzyParamConverter:
         border   = _clamp_list([opt_max + 0.5, opt_max + 3.5, opt_max + 6.5], lo, hi)
         warning  = _clamp_list([opt_max + 5, opt_max + 9, opt_max + 13], lo, hi)
         danger   = _clamp_list([opt_max + 11, opt_max + 15, opt_max + 28, opt_max + 33], lo, hi)
-        # 낮음 ends at opt_min - 0.5 (inside the 안정 ramp opt_min-1..opt_min) so that
+        # Low ends at opt_min - 0.5 (inside the Optimal ramp opt_min-1..opt_min) so that
         # x == opt_min - 1 still has non-zero membership (no point hole between sets).
         low      = _clamp_list([opt_min - 7, opt_min - 4, opt_min - 0.5], lo, hi)
         very_low = _clamp_list([opt_min - 22, opt_min - 17, opt_min - 6, opt_min - 2], lo, hi)
         return {
-            "매우낮음":    very_low,
-            "낮음":        low,
-            "안정(최적)":  stable,
-            "경계(상승)":  border,
-            "경고(고온)":  warning,
-            "위험(급고온)": danger,
+            "Very Low": very_low,
+            "Low": low,
+            "Optimal": stable,
+            "Rising / Watch": border,
+            "High Temperature / Warning": warning,
+            "Extreme Temperature / Danger": danger,
         }
 
     def _convert_ph(self, ph_min: float, ph_max: float) -> dict:
@@ -58,31 +58,31 @@ class FuzzyParamConverter:
         mild_alk    = _clamp_list([ph_max - 0.2, ph_max + 0.5, ph_max + 0.9], lo, hi)
         strong_alk  = _clamp_list([ph_max + 0.7, ph_max + 1.2, 14.0, 14.5], lo, hi)
         return {
-            "강산성(위험)":       strong_acid,
-            "약산성(경고–주의)":  mild_acid,
-            "안정(최적)":         stable,
-            "약알칼리(경고–주의)": mild_alk,
-            "강알칼리(위험)":     strong_alk,
+            "Strongly Acidic / Danger": strong_acid,
+            "Slightly Acidic / Caution": mild_acid,
+            "Optimal": stable,
+            "Slightly Alkaline / Caution": mild_alk,
+            "Strongly Alkaline / Danger": strong_alk,
         }
 
     def _convert_ec_hydro(self, ec_min: float, ec_max: float) -> dict:
         lo, hi = _EC_MIN, _EC_MAX
-        # Ramp width of the 안정 set; capped at half the span so the points stay
+        # Ramp width of the Stable set; capped at half the span so the points stay
         # monotonic for narrow ranges (e.g. 1.0-1.1 used to give [1.0, 1.1, 1.0, 1.1]).
         ramp = min(0.1, max(ec_max - ec_min, 0.0) / 2.0)
         stable    = _clamp_list([ec_min, ec_min + ramp, ec_max - ramp, ec_max], lo, hi)
         very_low  = _clamp_list([0.0, 0.0, ec_min * 0.3, ec_min * 0.5], lo, hi)
-        # 낮음 / 높음(경고) overlap the 안정 ramps by half a ramp, so that the optimal
+        # Low / High-Warning overlap the Stable ramp by half a ramp, so the optimal
         # range boundaries (ec_min, ec_max) are not points where every set is 0.
         low       = _clamp_list([ec_min * 0.4, ec_min * 0.7, ec_min + ramp / 2.0], lo, hi)
         high_warn = _clamp_list([ec_max - ramp / 2.0, ec_max + 0.4, ec_max + 0.8], lo, hi)
         very_high = _clamp_list([ec_max + 0.6, ec_max + 1.2, ec_max + 3.0, ec_max + 4.0], lo, hi)
         return {
-            "매우낮음":      very_low,
-            "낮음":          low,
-            "안정":          stable,
-            "높음(경고)":    high_warn,
-            "매우높음(위험)": very_high,
+            "Very Low": very_low,
+            "Low": low,
+            "Stable": stable,
+            "High / Warning": high_warn,
+            "Very High / Danger": very_high,
         }
 
     def convert(
@@ -93,7 +93,7 @@ class FuzzyParamConverter:
         """Convert raw growth parameters to fuzzy membership point overrides.
 
         Returns dict with keys: water_temperature, pH, EC_hydro
-        (water_temperature는 water_temp_optimal 우선, 없으면 air_temp_optimal 사용)
+        (water_temp_optimal is preferred; air_temp_optimal is the fallback)
         """
         fb = fallback_defaults or {}
 
@@ -105,7 +105,7 @@ class FuzzyParamConverter:
 
         result: dict = {}
 
-        # ── Water temperature (수온 우선, 없으면 공기 온도 사용) ────────────
+        # ── Water temperature (preferred over air temperature) ─────────────
         t_opt = _get("water_temp_optimal") or _get("air_temp_optimal")
         if isinstance(t_opt, (list, tuple)) and len(t_opt) == 2:
             result["water_temperature"] = self._convert_temperature(float(t_opt[0]), float(t_opt[1]))

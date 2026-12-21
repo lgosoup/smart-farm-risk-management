@@ -1,4 +1,4 @@
-"""넷제로 스마트팜 데모 페이지.
+"""Net-zero smart farm demo page.
 
 실행: streamlit run netzero_app.py
 
@@ -21,38 +21,38 @@ from netzero.simulator import CLIMATE_DIR, available_climates
 GRID_NAME = "kr_stylized"
 
 FUNCTION_LABELS = {
-    "water_temp_down": "수온 하강",
-    "water_temp_up": "수온 상승",
-    "flow_up": "유량 증가",
-    "ec_up": "EC 증가",
-    "ec_down": "EC 감소",
-    "turbidity_down": "탁도 감소",
-    "oxygen_supply": "산소 공급",
-    "air_exchange": "환기",
+    "water_temp_down": "Lower water temperature",
+    "water_temp_up": "Raise water temperature",
+    "flow_up": "Increase flow",
+    "ec_up": "Increase EC",
+    "ec_down": "Reduce EC",
+    "turbidity_down": "Reduce turbidity",
+    "oxygen_supply": "Supply oxygen",
+    "air_exchange": "Air exchange",
 }
 
 VAR_LABELS = {
-    "water_temperature": "수온",
-    "flow_ratio": "유량비",
+    "water_temperature": "Water temperature",
+    "flow_ratio": "Flow ratio",
     "EC": "EC",
-    "turbidity": "탁도",
+    "turbidity": "Turbidity",
     "pH": "pH",
 }
 
 SUMMARY_COLUMNS = {
-    "facility": "시설",
-    "controller": "운전 방식",
-    "in_range_%": "적정 범위 유지율(%)",
-    "alert_%": "경고 비율(%)",
-    "danger_h": "위험 시간(h)",
-    "energy_kWh": "에너지(kWh)",
-    "energy_saving_%": "에너지 절감률(%)",
-    "carbon_kg": "탄소(kgCO2e)",
-    "carbon_reduction_%": "탄소 감축률(%)",
-    "kgCO2/kWh": "평균 배출계수(kg/kWh)",
-    "cost_KRW": "전기요금(원)",
-    "pred_mae_first→last": "수온 예측오차(첫날→마지막날)",
-    "adapt_h": "적응 시간(h)",
+    "facility": "Facility",
+    "controller": "Controller",
+    "in_range_%": "Time in target range (%)",
+    "alert_%": "Alert rate (%)",
+    "danger_h": "Danger hours (h)",
+    "energy_kWh": "Energy (kWh)",
+    "energy_saving_%": "Energy saved (%)",
+    "carbon_kg": "Carbon emissions (kgCO2e)",
+    "carbon_reduction_%": "Carbon reduced (%)",
+    "kgCO2/kWh": "Mean emissions factor (kg/kWh)",
+    "cost_KRW": "Electricity cost (KRW)",
+    "pred_mae_first→last": "Water temperature prediction error (first to last day)",
+    "adapt_h": "Adaptation time (h)",
 }
 
 
@@ -108,17 +108,17 @@ def device_table(facility_name: str) -> pd.DataFrame:
     rows = []
     for d in fac.devices:
         if d.unit == "min":
-            levels = ", ".join(f"{x:g}" for x in d.levels) + " 분/시간"
+            levels = ", ".join(f"{x:g}" for x in d.levels) + " min/hour"
             power = f"{d.power_w:g} W"
         else:
-            levels = ", ".join(f"{x:g}" for x in d.levels) + f" {d.unit}/시간"
+            levels = ", ".join(f"{x:g}" for x in d.levels) + f" {d.unit}/hour"
             power = f"{d.energy_wh_per_unit:g} Wh/{d.unit}"
         rows.append({
             "ID": d.id,
-            "이름": d.name,
-            "기능": ", ".join(FUNCTION_LABELS.get(f, f) for f in d.functions),
-            "제어 단계": levels,
-            "소비전력": power,
+            "Device": d.name,
+            "Functions": ", ".join(FUNCTION_LABELS.get(f, f) for f in d.functions),
+            "Control levels": levels,
+            "Power use": power,
         })
     return pd.DataFrame(rows)
 
@@ -132,8 +132,8 @@ def summary_table(results: Sequence[EpisodeResult]) -> pd.DataFrame:
     if df.empty:
         return df
     df = df.rename(columns=SUMMARY_COLUMNS)
-    if "시설" in df.columns:
-        df = df.drop(columns=["시설"])
+    if "Facility" in df.columns:
+        df = df.drop(columns=["Facility"])
     return df
 
 
@@ -155,10 +155,10 @@ def water_temp_frame(results: Sequence[EpisodeResult]) -> pd.DataFrame:
     if not results:
         return pd.DataFrame()
     s0 = results[0].series
-    df = pd.DataFrame({"외기 온도": s0.get("outdoor", [])}, index=s0.get("hour", []))
+    df = pd.DataFrame({"Outdoor temperature": s0.get("outdoor", [])}, index=s0.get("hour", []))
     for r in results:
-        df[f"{_nm(r.controller)} 수온"] = r.series.get("water_temperature", [])
-    df.index.name = "시간(h)"
+        df[f"{_nm(r.controller)} water temperature"] = r.series.get("water_temperature", [])
+    df.index.name = "Time (h)"
     return df
 
 
@@ -168,14 +168,14 @@ def cumulative_carbon_frame(results: Sequence[EpisodeResult]) -> pd.DataFrame:
     df = pd.DataFrame(index=results[0].series.get("hour", []))
     for r in results:
         df[_nm(r.controller)] = pd.Series(r.series.get("carbon_kg", []), index=df.index).cumsum()
-    df.index.name = "시간(h)"
+    df.index.name = "Time (h)"
     return df
 
 
 def grid_ef_frame(grid: str = GRID_NAME) -> pd.DataFrame:
     g = load_grid(grid)
-    df = pd.DataFrame({"배출계수(kg/kWh)": g.emission_factor}, index=list(range(24)))
-    df.index.name = "시각"
+    df = pd.DataFrame({"Emissions factor (kg/kWh)": g.emission_factor}, index=list(range(24)))
+    df.index.name = "Hour"
     return df
 
 
@@ -192,7 +192,7 @@ def pred_error_frame(results: Sequence[EpisodeResult], window: int = 24) -> pd.D
     if not cols:
         return pd.DataFrame()
     df = pd.DataFrame(cols)
-    df.index.name = "시간(h)"
+    df.index.name = "Time (h)"
     return df
 
 
@@ -205,9 +205,9 @@ def coefficient_table(results: Sequence[EpisodeResult], facility_name: str) -> p
         for e in d.effects:
             nm = d.id if e.model != "exchange" else f"{d.id}:exchange"
             priors[(e.var, nm)] = e.prior
-            dev_names[nm] = d.name + (" (외기 교환)" if e.model == "exchange" else "")
+            dev_names[nm] = d.name + (" (outdoor exchange)" if e.model == "exchange" else "")
     priors[("water_temperature", "ambient")] = fac.prior_thermal_coupling
-    term_names = {"bias": "상수 변화", "ambient": "외기 열전달", "sun": "일사"}
+    term_names = {"bias": "Constant offset", "ambient": "Outdoor heat transfer", "sun": "Solar radiation"}
 
     learned = {r.controller: r.learned_coefficients for r in results if r.controller in ("C", "D") and r.learned_coefficients}
     if not learned:
@@ -222,15 +222,15 @@ def coefficient_table(results: Sequence[EpisodeResult], facility_name: str) -> p
     for var, nm in keys:
         prior = priors.get((var, nm), 0.0 if nm in term_names else None)
         row: Dict[str, object] = {
-            "변수": VAR_LABELS.get(var, var),
-            "항목": dev_names.get(nm, term_names.get(nm, nm)),
-            "사전값(프로필)": prior,
+            "Variable": VAR_LABELS.get(var, var),
+            "Term": dev_names.get(nm, term_names.get(nm, nm)),
+            "Prior (profile)": prior,
         }
         for c, coefs in learned.items():
             v = (coefs.get(var) or {}).get(nm)
-            row[f"{_nm(c)} 학습값"] = v
+            row[f"{_nm(c)} learned"] = v
             if v is not None and prior not in (None, 0.0):
-                row[f"{_nm(c)} 학습/사전"] = round(v / prior, 2)
+                row[f"{_nm(c)} / prior"] = round(v / prior, 2)
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -260,15 +260,15 @@ def last_commands(results: Sequence[EpisodeResult], facility_name: str, events: 
 def main() -> None:
     import streamlit as st
 
-    st.set_page_config(page_title="넷제로 스마트팜", layout="wide")
+    st.set_page_config(page_title="Net-Zero Smart Farm", layout="wide")
 
     @st.cache_data(show_spinner=False)
     def cached_run(facility, controllers, crop, climate, days, seed, degrade, remove):
         events = build_events(degrade, remove)
         return run_comparison(facility, list(controllers), crop, climate, days, seed, events)
 
-    st.title("넷제로 스마트팜: 탄소 인지형 제어 비교")
-    st.caption("같은 가상 농장에서 제어 방식 A~D를 돌려 에너지·탄소·작물 환경을 비교한다.")
+    st.title("Net-Zero Smart Farm: Controller Comparison")
+    st.caption("Compare energy use, carbon emissions, and crop conditions for controllers A-D in the same virtual farm.")
 
     facilities = available_facilities()
     fac_names = {f: load_facility(f).name for f in facilities}
@@ -282,128 +282,128 @@ def main() -> None:
     crops = available_crops()
 
     with st.sidebar:
-        st.header("실험 설정")
-        facility = st.selectbox("시설", facilities, format_func=lambda f: fac_names.get(f, f))
-        crop = st.selectbox("작물", crops, index=crops.index("basil") if "basil" in crops else 0)
-        climate = st.selectbox("기후", climates, index=climates.index("summer_south") if "summer_south" in climates else 0,
+        st.header("Experiment settings")
+        facility = st.selectbox("Facility", facilities, format_func=lambda f: fac_names.get(f, f))
+        crop = st.selectbox("Crop", crops, index=crops.index("basil") if "basil" in crops else 0)
+        climate = st.selectbox("Climate", climates, index=climates.index("summer_south") if "summer_south" in climates else 0,
                                format_func=lambda c: clim_names.get(c, c))
-        days = st.slider("기간(일)", 1, 14, 5)
-        seed = int(st.number_input("시드", min_value=0, max_value=9999, value=0, step=1))
-        controllers = st.multiselect("운전 방식", list(CONTROLLER_LABELS.keys()), default=list(DEFAULT_CONTROLLERS),
+        days = st.slider("Duration (days)", 1, 14, 5)
+        seed = int(st.number_input("Seed", min_value=0, max_value=9999, value=0, step=1))
+        controllers = st.multiselect("Controllers", list(CONTROLLER_LABELS.keys()), default=list(DEFAULT_CONTROLLERS),
                                      format_func=_nm)
 
         fac_obj = load_facility(facility)
         dev_ids = [d.id for d in fac_obj.devices]
         dev_label = {d.id: d.name for d in fac_obj.devices}
 
-        st.subheader("이벤트 (선택)")
+        st.subheader("Optional events")
         degrade = None
-        if st.checkbox("장치 성능 저하"):
-            dv = st.selectbox("저하 장치", dev_ids, format_func=lambda i: dev_label[i], key="deg_dev")
-            factor = st.slider("성능 비율", 0.1, 1.0, 0.5, 0.05, key="deg_factor")
-            dday = st.slider("발생일", 0, max(days - 1, 0), min(2, max(days - 1, 0)), key="deg_day") if days > 1 else 0
+        if st.checkbox("Degrade a device"):
+            dv = st.selectbox("Device to degrade", dev_ids, format_func=lambda i: dev_label[i], key="deg_dev")
+            factor = st.slider("Performance factor", 0.1, 1.0, 0.5, 0.05, key="deg_factor")
+            dday = st.slider("Start day", 0, max(days - 1, 0), min(2, max(days - 1, 0)), key="deg_day") if days > 1 else 0
             degrade = (dv, float(factor), int(dday))
         remove = None
-        if st.checkbox("장치 제거"):
-            rv = st.selectbox("제거 장치", dev_ids, format_func=lambda i: dev_label[i], key="rm_dev")
-            rday = st.slider("제거일", 0, max(days - 1, 0), min(2, max(days - 1, 0)), key="rm_day") if days > 1 else 0
+        if st.checkbox("Remove a device"):
+            rv = st.selectbox("Device to remove", dev_ids, format_func=lambda i: dev_label[i], key="rm_dev")
+            rday = st.slider("Removal day", 0, max(days - 1, 0), min(2, max(days - 1, 0)), key="rm_day") if days > 1 else 0
             remove = (rv, int(rday))
 
-        run = st.button("실행", type="primary", use_container_width=True)
+        run = st.button("Run experiment", type="primary", use_container_width=True)
 
     params = (facility, tuple(controllers), crop, climate, int(days), int(seed), degrade, remove)
     if run:
         st.session_state["params"] = params
 
     # 1. 장치 프로필
-    st.header("1. 시설 장치 프로필")
+    st.header("1. Facility equipment profile")
     if fac_obj.description:
         st.caption(fac_obj.description)
     st.dataframe(device_table(facility), hide_index=True, use_container_width=True)
-    st.caption("운전 방식은 장치 이름이 아니라 '기능'과 '영향 계수'만 보고 제어한다. 시설이 바뀌면 프로필만 교체한다.")
+    st.caption("Controllers use device functions and effect coefficients rather than device names; changing the facility swaps the profile.")
 
     run_params = st.session_state.get("params")
     if run_params is None:
-        st.info("왼쪽에서 설정을 고르고 '실행'을 누르세요.")
+        st.info("Choose settings in the sidebar and run the experiment.")
         return
     if run_params != params:
-        st.warning("설정이 바뀌었습니다. 아래 결과는 이전 실행 기준입니다. 다시 '실행'을 누르세요.")
+        st.warning("Settings have changed. Results below are from the previous run; run the experiment again.")
     r_fac, r_ctrls, r_crop, r_clim, r_days, r_seed, r_deg, r_rm = run_params
     if not r_ctrls:
-        st.warning("운전 방식을 하나 이상 선택하세요.")
+        st.warning("Select at least one controller.")
         return
 
-    with st.spinner("시뮬레이션 중..."):
+    with st.spinner("Running simulation..."):
         try:
             dicts = cached_run(*run_params)
         except Exception as e:  # noqa: BLE001
-            st.error(f"실행 오류: {e}")
+            st.error(f"Run failed: {e}")
             return
     results = results_from_dicts(dicts)
     events = build_events(r_deg, r_rm)
     st.caption(
-        f"시설 {fac_names.get(r_fac, r_fac)} · 작물 {r_crop} · 기후 {clim_names.get(r_clim, r_clim)} · {r_days}일 · 시드 {r_seed}"
-        + (" · 이벤트: " + ", ".join(
-            f"{ev.device} 성능 {ev.factor:g}배 ({ev.day}일차)" if ev.type == "degrade" else f"{ev.device} 제거 ({ev.day}일차)"
+        f"Facility: {fac_names.get(r_fac, r_fac)} · Crop: {r_crop} · Climate: {clim_names.get(r_clim, r_clim)} · {r_days} days · Seed: {r_seed}"
+        + (" · Events: " + ", ".join(
+            f"{ev.device} performance x{ev.factor:g} (day {ev.day})" if ev.type == "degrade" else f"{ev.device} removed (day {ev.day})"
             for ev in events) if events else "")
     )
 
     # 2. 비교 결과
-    st.header("2. 비교 결과")
+    st.header("2. Comparison results")
     cmp = d_vs_a(results)
     if cmp is not None:
         c1, c2, c3 = st.columns(3)
-        c1.metric("전기 절감률 (탄소 반영 vs 흔한 방식)", f"{cmp['energy_saving_%']:.1f}%")
-        c2.metric("탄소 감축률 (탄소 반영 vs 흔한 방식)", f"{cmp['carbon_reduction_%']:.1f}%")
-        c3.metric("적정 범위 유지율 (탄소 반영)", f"{cmp['in_range_D_%']:.1f}%", f"{cmp['in_range_diff_pp']:+.1f}%p vs 흔한 방식")
+        c1.metric("Energy saved (carbon-aware vs baseline)", f"{cmp['energy_saving_%']:.1f}%")
+        c2.metric("Carbon reduced (carbon-aware vs baseline)", f"{cmp['carbon_reduction_%']:.1f}%")
+        c3.metric("Time in target range (carbon-aware)", f"{cmp['in_range_D_%']:.1f}%", f"{cmp['in_range_diff_pp']:+.1f} pp vs baseline")
     else:
-        st.info("비교 지표는 '흔한 방식'과 '탄소 반영'을 모두 선택해야 표시됩니다.")
+        st.info("Select both the threshold baseline and carbon-aware controller to show comparison metrics.")
     st.dataframe(summary_table(results), hide_index=True, use_container_width=True)
-    with st.expander("운전 방식 설명"):
+    with st.expander("Controller descriptions"):
         for k in r_ctrls:
             st.markdown(f"- **{_nm(k)}**: {CONTROLLER_DESCRIPTIONS.get(k, '')}")
     if "A" not in r_ctrls:
-        st.caption("절감률·감축률 열은 '흔한 방식'이 있어야 계산됩니다.")
+        st.caption("Savings and reduction metrics require the threshold baseline.")
 
     # 3. 그래프
-    st.header("3. 시간별 변화")
+    st.header("3. Hourly trends")
     left, right = st.columns(2)
     with left:
-        st.subheader("수온과 외기 온도 (°C)")
+        st.subheader("Water and outdoor temperature (°C)")
         st.line_chart(water_temp_frame(results))
     with right:
-        st.subheader("누적 탄소 배출 (kgCO2e)")
+        st.subheader("Cumulative carbon emissions (kgCO2e)")
         st.line_chart(cumulative_carbon_frame(results))
     left, right = st.columns(2)
     with left:
-        st.subheader("시간대별 전력 배출계수")
+        st.subheader("Hourly grid emissions factor")
         st.bar_chart(grid_ef_frame())
-        st.caption("D는 배출계수가 낮은 시간대로 전력 사용을 옮긴다.")
+        st.caption("The carbon-aware controller shifts electricity use to hours with lower emissions factors.")
     with right:
-        st.subheader("수온 예측오차 (24시간 이동평균, °C)")
+        st.subheader("Water temperature prediction error (24-hour moving average, °C)")
         pe = pred_error_frame(results)
         if pe.empty:
-            st.info("'학습형' 또는 '탄소 반영'을 선택하면 표시됩니다.")
+            st.info("Select the adaptive or carbon-aware controller to show this chart.")
         else:
             st.line_chart(pe)
-            st.caption("시간이 지날수록 오차가 줄면 모델이 이 시설에 적응한 것이다.")
+            st.caption("A declining error over time indicates that the model is adapting to this facility.")
 
     # 4. 학습 계수
-    st.header("4. 학습된 장치 영향 계수")
+    st.header("4. Learned device-effect coefficients")
     ct = coefficient_table(results, r_fac)
     if ct.empty:
-        st.info("'학습형' 또는 '탄소 반영'을 선택하면 표시됩니다.")
+        st.info("Select the adaptive or carbon-aware controller to show learned coefficients.")
     else:
         st.dataframe(ct, hide_index=True, use_container_width=True)
-        st.caption("사전값은 프로필에 적힌 추정치, 학습값은 운전 데이터로 보정한 값이다 (시간당 변화량 / 제어 단위). 학습/사전이 1보다 작으면 실제 효과가 예상보다 약하다는 뜻이다.")
+        st.caption("Priors are profile estimates; learned values are fitted from run data (hourly change per control unit). A learned-to-prior ratio below 1 means the observed effect is weaker than expected.")
 
     # 5. 장치 명령
-    st.header("5. 장치 명령 예시")
+    st.header("5. Example device commands")
     who, cmds = last_commands(results, r_fac, events)
     if not cmds:
-        st.info("표시할 명령이 없습니다.")
+        st.info("No commands are available to display.")
     else:
-        st.caption(f"{_nm(who) if who else ''} 방식의 마지막 시간 제어값을 하드웨어 명령으로 변환한 결과")
+        st.caption(f"Hardware commands generated from the last hourly control values for {_nm(who) if who else 'the selected controller'}.")
         st.json(cmds)
 
 

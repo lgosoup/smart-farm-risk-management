@@ -21,27 +21,27 @@ def _run(inputs, ec_mode=None):
 def test_normal_stable():
     inputs = {"water_temperature": 12.5, "pH": 6.5, "flow_ratio": 1.0, "EC": 0.12, "turbidity": 0.5, "air_temperature": 22.0, "humidity": 55.0}
     score, risk_label, *_ = _run(inputs, ec_mode="water")
-    assert risk_label in {"매우안정", "안정", "경계", "주의"}
+    assert risk_label in {"Very Stable", "Stable", "Watch", "Caution"}
 
 
 def test_high_temp_danger():
-    # water_temperature emergency level → R2 fires → 위험
+    # Critically high water temperature fires R2 and raises Danger.
     inputs = {"water_temperature": 34.0, "pH": 6.6, "flow_ratio": 1.0, "EC": 0.1, "turbidity": 0.5, "air_temperature": 35.0, "humidity": 60.0}
     _, risk_label, *_ = _run(inputs, ec_mode="water")
-    assert risk_label in {"경고", "위험"}
+    assert risk_label in {"Warning", "Danger"}
 
 
 def test_temp_rising_and_flow_low():
-    # 고온 + 유량 저하 → R6 발화 → 경고 이상
+    # High temperature plus low flow fires R6 and raises an alert.
     inputs = {"water_temperature": 31.0, "pH": 6.6, "flow_ratio": 0.5, "EC": 0.1, "turbidity": 0.8, "air_temperature": 30.0, "humidity": 65.0}
     _, risk_label, *_ = _run(inputs, ec_mode="water")
-    assert risk_label in {"경고", "위험"}
+    assert risk_label in {"Warning", "Danger"}
 
 
 def test_flow_low_and_turbid():
     inputs = {"water_temperature": 12.0, "pH": 6.5, "flow_ratio": 0.55, "EC": 0.12, "turbidity": 10.0, "air_temperature": 22.0, "humidity": 55.0}
     _, risk_label, *_ = _run(inputs, ec_mode="water")
-    assert risk_label in {"주의", "경고", "위험"}
+    assert risk_label in {"Caution", "Warning", "Danger"}
 
 
 def test_ec_mode_branching():
@@ -73,8 +73,8 @@ def test_alert_escalation_action_key():
         recent_risk_labels=["위험", "위험"],
         save_history=False,
     )
-    assert packet["risk"]["risk_label"] == "위험"
-    assert packet["action_key"] == "긴급"
+    assert packet["risk"]["risk_label"] == "Danger"
+    assert packet["action_key"] == "Emergency"
 
 
 def test_driver_end_to_end_packet_fields():
@@ -82,4 +82,4 @@ def test_driver_end_to_end_packet_fields():
     packet = run_assessment(inputs, ec_mode="water", history_inputs=[], recent_risk_labels=[], save_history=False)
     assert "risk" in packet and "rules_fired_topN" in packet
     assert "timeseries" in packet and "sensor_integrity" in packet and "recommendations" in packet
-    assert packet["risk"]["risk_label"] in {"매우안정", "안정", "경계", "주의", "경고", "위험"}
+    assert packet["risk"]["risk_label"] in {"Very Stable", "Stable", "Watch", "Caution", "Warning", "Danger"}

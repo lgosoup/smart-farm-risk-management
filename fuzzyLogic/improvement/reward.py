@@ -5,6 +5,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+try:
+    from ..labels import is_alarm_label
+except ImportError:  # improvement modules may be imported from fuzzyLogic directly
+    from labels import is_alarm_label
+
 _DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 # 프로젝트 루트(= smartfarm/ 패키지가 있는 폴더). 예전에는 한 단계 더 위(상위 폴더)를 가리켜
 # smartfarm.vision을 찾지 못하고 항상 휴리스틱 보상으로 떨어졌다.
@@ -40,16 +45,18 @@ def compute_reward(
         vision_result = compute_vision_reward(vision_capture_dir)
         if vision_result is not None:
             reward, details = vision_result
-            log.info("비전 보상 계산 완료: composite=%.4f reward=%.4f", details.get("composite", 0), reward)
+            log.info("Vision reward calculated: composite=%.4f reward=%.4f", details.get("composite", 0), reward)
             return reward, details
     except Exception as e:
-        log.warning("비전 보상 계산 실패 (%s) — 휴리스틱으로 fallback", e)
+        log.warning("Vision reward failed (%s); using heuristic fallback", e)
 
     # Priority 2: heuristic fallback
     labels: List[str] = []
     scores: List[float] = []
     for p in recent_packets:
         ak = p.get("action_key")
+        if not isinstance(ak, str):
+            ak = (p.get("risk") or {}).get("risk_label") if isinstance(p.get("risk"), dict) else None
         if isinstance(ak, str):
             labels.append(ak)
         risk = p.get("risk") if isinstance(p.get("risk"), dict) else {}
@@ -58,7 +65,7 @@ def compute_reward(
             scores.append(float(rs))
 
     n = max(len(labels), 1)
-    alarm_like = sum(1 for x in labels if x in {"경고", "위험", "긴급"})
+    alarm_like = sum(1 for x in labels if is_alarm_label(x))
     alarm_rate = alarm_like / n
 
     # stability: penalize large score jumps
