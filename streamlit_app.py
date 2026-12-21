@@ -149,7 +149,7 @@ def _range_hint(var_key: str, var_cfg, ranges: Dict[str, Tuple[float, float]]) -
     unit = _var_unit(var_key)
     unit_text = f" ({unit})" if unit else ""
     if ideal:
-    return f"Target range{unit_text}: {_fmt_range(ideal)}"
+        return f"Target range{unit_text}: {_fmt_range(ideal)}"
     return f"Target range{unit_text}: -"
 
 
