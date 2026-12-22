@@ -922,6 +922,7 @@ class HydroponicEnvironment:
             "battery_soc": state.battery_soc,
             "battery_temperature": state.battery_temperature_c,
             "turbidity": state.auxiliary_sensors.get("turbidity", 0.0),
+            "CO2": state.air_co2_ppm,
         }
         values: Dict[str, float] = {}
         valid: Dict[str, bool] = {}

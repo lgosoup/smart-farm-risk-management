@@ -27,6 +27,7 @@ from .criteria import (
     readings_from_observation,
 )
 from .energy_estimate import CandidateEnergy, EnergyEstimator
+from .air_model import AirModel, OutdoorAir
 from .model import LearnedDynamics
 from .temperature_schedule import AirBand
 
@@ -49,6 +50,15 @@ FAR_OUTSIDE_C = 3.0
 STEP_SHARE = 1.0 / 3.0
 STEP_DOWN_C = 1.0
 
+# criteria predicted by the air model -> (its variables, all needed)
+AIR_CRITERIA = {"air": ("air_temperature",), "humidity": ("air_temperature", "vapor_g_kg")}
+# Danger stages are strict. Inside the danger lines, candidates whose summed deviation differs by
+# less than this count as equal and energy decides. 0.1 over the weights 1 + 0.5 + 0.5 is 5 % of a
+# range width, e.g. 0.25 degC of a 5 degC range (an assumption, below what a grower would act on).
+STAGE_TOLERANCE = {"danger_deviation": 1e-6, "deviation": 0.1}
+# Judged by the size of the deviation, not by the count of states outside: the air crosses the
+# edge of its narrow time-of-day band all the time, and a count would treat 0.01 degC as a whole step.
+COUNTED_BY_SIZE = frozenset(AIR_CRITERIA)
 LEARNED_CRITERIA = tuple(name for name, role in PREDICTION_ROLES.items() if role == "learned")
 from .simulator import Climate
 
@@ -93,10 +103,23 @@ def _steps_for_hours(ctx, hours: float) -> int:
     return max(1, int(round(float(hours) / step_h)))
 
 
+def _outdoor_air(ctx, hour: float) -> Optional[OutdoorAir]:
+    """Outdoor air observed now or issued for `hour`; None on paths without weather points."""
+    point_at = getattr(getattr(ctx, "climate", None), "point_at", None)
+    return OutdoorAir.from_weather(point_at(hour)) if point_at is not None else None
+
+
+def _valid(obs: Mapping[str, float]) -> Dict[str, float]:
+    """The readings of an observation that are present and valid."""
+    mask = getattr(obs, "valid_mask", None)
+    return {k: float(obs[k]) for k in obs if mask is None or mask.get(k, False)}
+
+
 class Controller:
     label = "?"
     name = "controller"
     model: Optional[LearnedDynamics] = None
+    air: Optional[AirModel] = None
     # failed/unavailable devices reported by the capability set; never commanded
     unavailable: frozenset = frozenset()
 
@@ -140,6 +163,9 @@ class Controller:
             self.last_update = {"updated": False, "reason": "학습 꺼짐"}
             return
         now = _at(ctx, 0)
+        outdoor = _outdoor_air(ctx, now)
+        if self.air is not None and outdoor is not None:
+            self.air.learn_from(_valid(obs), control, outdoor, ctx.climate.sun(now), _valid(obs_next))
         results = self.model.update(obs, control, ctx.climate.outdoor_temp(now), ctx.climate.sun(now), obs_next)
         updated = sorted(var for var, r in results.items() if r.get("updated"))
         # updated only when at least one variable was actually updated
@@ -154,6 +180,8 @@ class Controller:
         self.facility = facility
         if self.model is not None:
             self.model.rebuild(facility)
+        if self.air is not None:
+            self.air.rebuild(facility)
 
 
 # ----------------------------------------------------------------------------
@@ -339,6 +367,7 @@ class FuzzyOptimizer(Controller):
         self.horizon = max(1, int(horizon))
         self.w = weights or OptimizerWeights()
         self.model = LearnedDynamics(facility, learn=learn)
+        self.air = AirModel(facility, learn=learn)
         self.prev: Control = facility.idle_control()
         # same bounds and danger lines as the after-the-fact safety evaluation
         self.crop_criteria = Criteria.from_crop(crop)
@@ -490,8 +519,29 @@ class FuzzyOptimizer(Controller):
                 aggravated.append(name)
         return {"aggravated": aggravated, "uncertain": uncertain}
 
+    def _allowed(self, control: Control) -> bool:
+        """Operating rules shared with the simple controller: never heat and cool the air at the
+        same time, and burn fuel only when every available electric air heater runs in full."""
+        on = [d for d in self.facility.devices if control.get(d.id, 0.0) > d.min_level]
+        roles = {f for d in on for f in d.functions}
+        if {"air_temp_up", "air_temp_down"} <= roles:
+            return False
+        if any(d.type == "fuel_heater" for d in on):
+            return all(control.get(d.id, 0.0) >= max(d.levels) for d in self.facility.devices
+                       if d.type != "fuel_heater" and "air_temp_up" in d.functions and d.id not in self.unavailable)
+        return True
+
+    def _predicted_criteria(self, readings, outdoor_air: Optional[OutdoorAir]) -> Tuple[str, ...]:
+        """Criteria judged on a prediction now: the air ones only with outdoor air data, a
+        valid reading and a model that has learned from enough transitions."""
+        if outdoor_air is None or readings.get("air") is None or readings.get("water_temperature") is None:
+            return LEARNED_CRITERIA
+        return LEARNED_CRITERIA + tuple(
+            name for name, needs in AIR_CRITERIA.items()
+            if readings.get(name) is not None and all(self.air.ready(v) for v in needs))
+
     def _safety_key(self, states, control: Control, readings, observed, daylight: bool,
-                    outdoor: Optional[float] = None):
+                    outdoor: Optional[float] = None, predicted: Tuple[str, ...] = LEARNED_CRITERIA):
         """Lexicographic safety rank of one candidate (smaller is safer), see SAFETY_KEY:
         0 observed danger states this candidate pushes further out,
         1 predicted danger lines crossed + observed danger states left unaddressed,
@@ -504,10 +554,10 @@ class FuzzyOptimizer(Controller):
         dangers, outside, dev, danger_dev = set(), set(), 0.0, 0.0
         for k, x in enumerate(states):
             r = dict(readings)
-            for name, role in PREDICTION_ROLES.items():
-                if role == "learned" and r.get(name) is not None:
+            for name in predicted:
+                if r.get(name) is not None:
                     r[name] = float(x[OBSERVATION_KEYS[name]])
-            res = self.criteria.evaluate(r, daylight=daylight, names=LEARNED_CRITERIA)
+            res = self.criteria.evaluate(r, daylight=daylight, names=predicted)
             dangers |= res.dangers
             outside |= res.outside
             dev += (1.0 if k == 0 else 0.5) * sum(res.normalized.values())
@@ -515,7 +565,7 @@ class FuzzyOptimizer(Controller):
             danger_dev += (1.0 if k == 0 else 0.5) * sum(
                 self.criteria.danger_excess(n, float(r[n]), daylight) for n in res.dangers)
         unaddressed = sorted(
-            name for name in observed.outside - set(LEARNED_CRITERIA)
+            name for name in observed.outside - set(predicted)
             if not (PREDICTION_ROLES.get(name) == "direction_only"
                     and self._pushes_toward(control, name, readings.get(name), daylight, readings, outdoor))
         )
@@ -523,13 +573,15 @@ class FuzzyOptimizer(Controller):
         unaddressed_dangers = sorted(n for n in unaddressed if n in observed.dangers
                                      and self._can_address(n, readings, daylight, outdoor))
         actions = self._observed_actions(control, readings, observed, daylight, outdoor)
-        aggravated = actions["aggravated"]
+        # the size of the effect is known for a predicted state, so its direction alone no longer
+        # ranks a candidate - except in observed danger, which nothing may push further out
+        aggravated = [n for n in actions["aggravated"] if n not in predicted or n in observed.dangers]
         key = (
             sum(1 for n in aggravated if n in observed.dangers),
             len(dangers) + len(unaddressed_dangers),
             round(danger_dev, 4),
             len(aggravated),
-            len(outside),
+            len(outside - COUNTED_BY_SIZE),
             round(dev, 4),
             len(unaddressed),
             len(actions["uncertain"]),
@@ -733,6 +785,8 @@ class FuzzyOptimizer(Controller):
         readings = readings_from_observation(obs)
         observed = self.criteria.evaluate(readings, daylight=daylight)
         observed_info = self._observed_safety(obs, ctx, observed, daylight)
+        observed_info["predicted_criteria"] = sorted(self._predicted_criteria(readings, _outdoor_air(ctx, _at(ctx, 0))))
+        observed_info["uncertain"]["not_predicted"] = sorted(observed.outside - set(observed_info["predicted_criteria"]))
         invalid = self._invalid_inputs(obs, ("water_temperature", "pH", "EC", "flow_ratio", "turbidity"))
         if invalid:
             u = self._safe_idle()
@@ -748,8 +802,13 @@ class FuzzyOptimizer(Controller):
         # horizon counts control steps; the k-th prediction uses inputs at _at(ctx, k)
         t, clim, grid = _at(ctx, 0), ctx.climate, ctx.grid
         idle = self._safe_idle()
-        candidates = self.facility.candidates(self.needed_functions(obs, daylight, clim.outdoor_temp(t)),
-                                              self.unavailable)
+        outdoor_air = [_outdoor_air(ctx, _at(ctx, k)) for k in range(self.horizon)]
+        predicted = self._predicted_criteria(readings, outdoor_air[0])
+        needed = self.needed_functions(obs, daylight, clim.outdoor_temp(t))
+        if "air" in predicted:   # its effect is predicted: every air device is worth comparing
+            needed += [f for f in ("air_temp_up", "air_temp_down", "air_exchange") if f not in needed]
+        candidates = [c for c in self.facility.candidates(needed, self.unavailable) if self._allowed(c)]
+        valid_now = _valid(obs)
         report = dict(self.facility.last_candidate_report)
         if not candidates:
             self.prev = idle
@@ -768,19 +827,23 @@ class FuzzyOptimizer(Controller):
             run = c if settled is None else {k: settled.served_control.get(k, v) for k, v in c.items()}
             # lookahead: assume this control is held for the next steps
             # (constant-input rollout), so pre-cooling before a hot hour pays off
-            rollout = [self.model.predict(obs, run, clim.outdoor_temp(t), clim.sun(t))]
-            for k in range(1, self.horizon):
-                rollout.append(self.model.predict(rollout[-1], run, clim.outdoor_temp(_at(ctx, k)),
-                                                  clim.sun(_at(ctx, k))))
+            rollout, x, air = [], obs, valid_now
+            for k in range(self.horizon):
+                x = self.model.predict(x, run, clim.outdoor_temp(_at(ctx, k)), clim.sun(_at(ctx, k)))
+                if "air" in predicted:
+                    air = {**air, **self.air.predict_air(air, run, outdoor_air[k], clim.sun(_at(ctx, k))),
+                           "water_temperature": x["water_temperature"]}
+                    x.update({key: air[key] for key in ("air_temperature", "RH", "CO2") if key in air})
+                rollout.append(x)
             safety_key, safety_detail = self._safety_key(rollout, run, readings, observed, daylight,
-                                                         clim.outdoor_temp(t))
+                                                         clim.outdoor_temp(t), predicted)
             pool.append((c, run, rollout, safety_key, safety_detail, settled))
         # 0) the shared safety criteria come first: a safe candidate wins however
         #    much it costs; if none is safe, the least violating one is taken
         stages = []
         for i, stage in enumerate(SAFETY_KEY):
             best = min(row[3][i] for row in pool)
-            kept = [row for row in pool if row[3][i] <= best + (1e-6 if stage.endswith("deviation") else 0)]
+            kept = [row for row in pool if row[3][i] <= best + STAGE_TOLERANCE.get(stage, 0)]
             if len(kept) < len(pool):
                 stages.append({"stage": stage, "removed": len(pool) - len(kept), "kept": len(kept)})
             pool = kept

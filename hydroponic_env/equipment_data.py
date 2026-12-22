@@ -116,11 +116,13 @@ def ventilation_ua_w_k(ach_per_hour: float, volume_m3: float) -> float:
 SENSOR_NOISE_SD: Mapping[str, float] = {
     "air_temperature": 0.01, "RH": 0.1, "water_temperature": 0.02, "pH": 0.01,
     "DO": 0.005, "reservoir_volume_l": 0.5,
+    "CO2": 5.0,   # assumed, infrared (NDIR) greenhouse sensor
 }
 SENSOR_NOISE_RELATIVE: Mapping[str, float] = {"EC": 0.002, "DLI": 0.0025}
 SENSOR_BIAS_SD: Mapping[str, float] = {
     "air_temperature": 0.05, "RH": 0.5, "water_temperature": 0.25, "pH": 0.05,
     "DO": 0.025, "reservoir_volume_l": 1.25,
+    "CO2": 15.0,  # assumed
 }
 SENSOR_BIAS_RELATIVE_SD: Mapping[str, float] = {"EC": 0.01, "DLI": 0.025}
 

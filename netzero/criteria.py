@@ -7,6 +7,8 @@ same danger lines. Nothing here relaxes a bound or a danger line.
 
 Which states the controller can predict, and how, is stated in PREDICTION_ROLES:
   learned         one-step RLS model with device effects (netzero.model)
+  (air and humidity move to a learned model too once netzero.air_model has seen enough
+  transitions; until then, or without outdoor air data, the roles below apply)
   direction_only  not predicted; only the sign of a running device is known
                   (air heating/cooling roles from step 03, aerators raise DO)
   observed_only   not predicted and no device with a known sign: judged on the

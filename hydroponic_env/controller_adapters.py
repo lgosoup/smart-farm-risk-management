@@ -54,6 +54,7 @@ SIGNAL_UNITS = {
     "VPD": "kPa",
     "DO": "mg/L",
     "DLI": "mol/m2/day",
+    "CO2": "ppm",
     "battery_soc": "fraction",
 }
 DEVICE_UNIT_ALIASES = {"ml": "mL"}

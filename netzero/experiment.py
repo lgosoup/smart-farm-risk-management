@@ -1013,6 +1013,7 @@ def run_physical_episode(
                 {"kind": "synthetic", "climate": climate, "varies_with_seed": True}),
             # light aggregates kept with or without the trace (step 18)
             "decision_summary": decision_summary.as_dict(),
+            "air_model_diagnostics": (controller.air.diagnostics() if controller.air is not None else None),
             "rls_diagnostics": (controller.model.diagnostics()
                                 if controller.model is not None and controller.model.learn else None),
             "state_support": support,
