@@ -30,6 +30,8 @@ PRESSURE_KPA = 101.325
 COIL_TEMPERATURE_C = 10.0   # assumed surface of a cooling coil, for the sign of drying only
 COIL_G_KG = 1000.0 * humidity_ratio_from_rh(COIL_TEMPERATURE_C, 100.0, PRESSURE_KPA)
 
+DRYER_COIL_G_KG = 1000.0 * humidity_ratio_from_rh(5.0, 100.0, PRESSURE_KPA)   # assumed, as above
+
 BOUNDS.update({"air_temperature": (-30.0, 80.0), "vapor_g_kg": (0.0, 80.0), "CO2": (0.0, 5000.0)})
 # expected one-step model error, which is larger than the sensor noise
 NOISE_SD.update({"air_temperature": 0.5, "vapor_g_kg": 0.4, "CO2": 10.0})
@@ -37,9 +39,10 @@ NOISE_SD.update({"air_temperature": 0.5, "vapor_g_kg": 0.4, "CO2": 10.0})
 # (prior, 1-sigma) per 15-minute step; device terms at full output
 _PRIORS: Dict[str, Dict[str, Tuple[float, float]]] = {
     "air_temperature": {"bias": (0.0, 0.5), "ambient": (0.25, 0.25), "water": (0.05, 0.1), "sun": (5.0, 5.0),
-                        "heater": (5.0, 4.0), "cooler": (-4.0, 3.0), "fan": (0.2, 0.2)},
+                        "heater": (5.0, 4.0), "cooler": (-4.0, 3.0), "fan": (0.2, 0.2),
+                        "dryer": (1.0, 1.0), "lamp": (0.5, 0.5)},
     "vapor_g_kg": {"bias": (0.0, 0.3), "ambient": (0.1, 0.1), "sun": (0.5, 1.0), "evaporation": (0.02, 0.05),
-                   "cooler": (-0.1, 0.2), "fan": (0.4, 0.3)},
+                   "cooler": (-0.1, 0.2), "fan": (0.4, 0.3), "dryer": (-0.5, 0.4)},
     "CO2": {"bias": (0.0, 5.0), "ambient": (0.1, 0.1), "sun": (-20.0, 60.0), "fan": (0.4, 0.3)},
 }
 
@@ -56,7 +59,12 @@ class OutdoorAir(NamedTuple):
                    float(weather.outdoor_co2_ppm))
 
 
+DEVICE_KINDS = ("heater", "cooler", "fan", "dryer", "lamp")
+
+
 def _kind(device) -> Optional[str]:
+    if device.type in ("dehumidifier", "grow_light"):
+        return "dryer" if device.type == "dehumidifier" else "lamp"
     if device.type == "ventilation_fan":
         return "fan"
     if "air_temp_up" in device.functions:
@@ -74,7 +82,7 @@ class AirModel(LearnedDynamics):
         devices = [(kind, d.id) for d in facility.devices for kind in [_kind(d)] if kind]
         for var in AIR_VARS:
             priors = _PRIORS[var]
-            feats: List[Tuple[str, Optional[str]]] = [(k, None) for k in priors if k not in ("heater", "cooler", "fan")]
+            feats: List[Tuple[str, Optional[str]]] = [(k, None) for k in priors if k not in DEVICE_KINDS]
             feats += [(kind, dev) for kind, dev in devices if kind in priors]
             theta = np.array([priors[k][0] for k, _ in feats]) * scale
             P0 = np.diag((np.array([priors[k][1] for k, _ in feats]) * scale / NOISE_SD[var]) ** 2)
@@ -112,8 +120,8 @@ class AirModel(LearnedDynamics):
                 out.append(max(0.0, 1000.0 * humidity_ratio_from_rh(air, 100.0, PRESSURE_KPA) - value))
             elif kind == "fan":
                 out.append(share * difference)
-            elif kind == "cooler" and vm.var == "vapor_g_kg":
-                out.append(share * max(0.0, value - COIL_G_KG))
+            elif kind in ("cooler", "dryer") and vm.var == "vapor_g_kg":
+                out.append(share * max(0.0, value - (COIL_G_KG if kind == "cooler" else DRYER_COIL_G_KG)))
             else:
                 out.append(share)
         return np.array(out, dtype=float)

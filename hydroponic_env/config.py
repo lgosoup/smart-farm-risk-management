@@ -822,6 +822,10 @@ def _physical_preset(device, block: Mapping[str, object], hp_curve: str) -> Dict
     elif preset == "led":
         out = dict(waste_heat_target="air", waste_heat_fraction=1.0,
                    effect_source="item 2 research B: LED light and heat end up as room heat")
+    elif preset == "dehumidifier":
+        # its electricity and the heat of condensation both stay in the room
+        out = dict(waste_heat_target="air", waste_heat_fraction=1.0,
+                   effect_source="compressor dehumidifier; condensate leaves the house")
     elif preset:
         raise ValueError(f"device {device.id}: unknown physical preset {preset!r}")
     for key, value in block.items():
@@ -906,7 +910,7 @@ def config_from_netzero_facility(
             resource_per_unit=copy.deepcopy(device.resource_per_unit),
             effects_per_hour_at_full_output=effects,
             effect_quality="assumed",
-            effect_source=f"legacy prior from facility {facility.facility_id}",
+            effect_source=f"legacy prior from facility {facility.raw.get('basic_facility_id', facility.facility_id)}",
             available=True,
         )
         kwargs.update(physical)

@@ -89,9 +89,15 @@ def _run(result: EpisodeResult, facility: Facility, device_set: str) -> Dict[str
     }
 
 
-def _shared(result: EpisodeResult) -> str:
-    """What runs with different equipment must still share."""
-    ec = result.episode_config or {}
+ACTUATOR_STATES = ("actuator_output", "actuator_on_seconds", "actuator_off_seconds")
+
+
+def _shared(result: EpisodeResult, common: frozenset) -> str:
+    """What runs with different equipment must still share. The state of a device before the
+    first step is compared for the devices every run has."""
+    ec = dict(result.episode_config or {})
+    ec["initial_state"] = {k: {d: v for d, v in value.items() if d in common} if k in ACTUATOR_STATES else value
+                           for k, value in (ec.get("initial_state") or {}).items()}
     config = {k: v for k, v in (ec.get("config") or {}).items() if k not in ("equipment", "facility_id")}
     policy = (ec.get("run_info") or {}).get("evaluation_policy")
     return json.dumps([result.crop, result.days, result.seed, config, policy] + [ec.get(k) for k in (
@@ -126,8 +132,12 @@ def build(scenario_id: str, title: str, results: Sequence[tuple], criteria: Crit
     weather = [row["exogenous"]["weather"] for row in first.environment_trace]
     equipment: Dict[str, object] = {}
     by_set: Dict[str, tuple] = {}
+    common = frozenset.intersection(*(frozenset(_equipment(result)) for result, _, _ in results))
+    extra = {device_set: set(_equipment(result)) - common for result, _, device_set in results}
+    if extra.get("basic"):
+        raise ValueError(f"the basic set has devices the other runs lack: {sorted(extra['basic'])}")
     for result, _, device_set in results:
-        if _shared(result) != _shared(first):
+        if _shared(result, common) != _shared(first, common):
             raise ValueError("the runs do not share the same condition")
         if [row["exogenous"]["weather"] for row in result.environment_trace] != weather:
             raise ValueError("the runs do not share the same condition: weather or time differs")

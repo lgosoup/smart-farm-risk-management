@@ -1,0 +1,196 @@
+"""Step 27: dehumidifier, LED and the four configurations."""
+import copy
+import json
+from dataclasses import asdict, replace
+
+import pytest
+
+from hydroponic_env.config import WeatherPoint, config_from_netzero_facility, netzero_facility_for_interval
+from hydroponic_env.environment import HEAT_BALANCE_KEYS, HydroponicEnvironment
+from hydroponic_env.rootzone import dehumidifier_removal_kg
+from netzero.criteria import Criteria
+from netzero.experiment import run_physical_episode
+from netzero.facility import FACILITIES_DIR, load_facility
+from netzero.four_configurations import FACILITIES, RUNS
+from netzero.fuzzy import get_crop_model
+from netzero.lighting import LightPlan, simple_light
+from netzero.screen_data import build
+
+DAYS = 1
+
+
+@pytest.fixture(scope="module")
+def runs():
+    out = []
+    for controller, device_set in RUNS:
+        result = run_physical_episode(FACILITIES[device_set], controller, crop="basil", days=DAYS, seed=0)
+        out.append((result, netzero_facility_for_interval(load_facility(FACILITIES[device_set]), 15), device_set))
+    return out
+
+
+@pytest.fixture(scope="module")
+def criteria():
+    return Criteria.from_crop(get_crop_model("basil"))
+
+
+def equipment(name):
+    return {e.equipment_id: e for e in config_from_netzero_facility(load_facility(name)).equipment}
+
+
+def test_extended_is_the_basic_house_plus_two_devices():
+    basic, extended = (config_from_netzero_facility(load_facility(FACILITIES[k])) for k in ("basic", "extended"))
+    a, b = equipment(FACILITIES["basic"]), equipment(FACILITIES["extended"])
+    assert set(b) - set(a) == {"dehumidifier", "grow_light"} and set(a) <= set(b)
+    assert all(asdict(a[k]) == asdict(b[k]) for k in a)
+    same = replace(extended, facility_id=basic.facility_id, equipment=basic.equipment)
+    assert asdict(same) == asdict(basic)
+
+
+def test_an_extended_profile_may_only_add_devices(tmp_path):
+    source = json.loads((FACILITIES_DIR / f"{FACILITIES['extended']}.json").read_text(encoding="utf-8"))
+    (tmp_path / "evaluation_greenhouse.json").write_text(
+        (FACILITIES_DIR / "evaluation_greenhouse.json").read_text(encoding="utf-8"), encoding="utf-8")
+    path = tmp_path / "x.json"
+    for change in ({"envelope": {}}, {"add_devices": [{**source["add_devices"][0], "id": "vent_fan"}]}):
+        path.write_text(json.dumps({**source, **change}), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_facility(path)
+
+
+def test_added_devices_have_the_stated_power_and_effect():
+    e = equipment(FACILITIES["extended"])
+    dryer, lamp = e["dehumidifier"], e["grow_light"]
+    litres = dryer.effects_per_hour_at_full_output["dehumidifier_l_per_hour"]
+    assert litres / (dryer.electric_power_w(1.0, 25, 25) / 1000) == pytest.approx(1.70, rel=0.01)
+    assert lamp.effects_per_hour_at_full_output["led_ppfd_umol_m2_s"] * 8 / lamp.electric_power_w(1.0, 25, 25) == pytest.approx(2.5)
+    assert dryer.waste_heat_target == lamp.waste_heat_target == "air" and not dryer.is_thermal and not lamp.is_thermal
+
+
+def test_dehumidifier_removal_depends_on_the_moisture_in_the_air():
+    class State:
+        air_humidity_ratio_kg_kg = 0.0
+    config = config_from_netzero_facility(load_facility(FACILITIES["extended"]))
+    eq = {e.equipment_id: e for e in config.equipment}
+    out = {k: 0.0 for k in eq}
+    out["dehumidifier"] = 1.0
+
+    def litres_per_hour(humidity):
+        State.air_humidity_ratio_kg_kg = humidity
+        return dehumidifier_removal_kg(State, config, out, eq, 1.0) * 3600
+
+    assert litres_per_hour(0.0054) == 0.0 and litres_per_hour(0.004) == 0.0
+    assert litres_per_hour(0.0079) == pytest.approx(0.49, rel=0.01)
+    assert 0 < litres_per_hour(0.006) < 0.49
+    assert litres_per_hour(0.020) == pytest.approx(0.49)      # never above the rating
+    out["dehumidifier"] = 0.0
+    assert litres_per_hour(0.020) == 0.0
+
+
+def test_heat_moisture_and_electricity_are_counted_once():
+    """One second of physics with and without each device: the difference is that device's own heat."""
+    config = config_from_netzero_facility(load_facility(FACILITIES["extended"]))
+    weather = WeatherPoint(timestamp="2023-01-01T00:00:00", outdoor_temperature_c=20.0,
+                           relative_humidity_pct=60.0, solar_w_m2=0.0)
+    eq = {e.equipment_id: e for e in config.equipment}
+
+    def air_heat_j(name, removed_kg):
+        env = HydroponicEnvironment(config)
+        env.reset(seed=0)
+        env._heat_balance = {key: 0.0 for key in HEAT_BALANCE_KEYS}
+        env._advance_physics(weather, {k: float(k == name) for k in eq}, eq, 1.0, 0.0, removed_kg)
+        return env._heat_balance["air_source_j"]
+
+    none, kg = air_heat_j(None, 0.0), 0.49 / 3600
+    assert air_heat_j("grow_light", 0.0) - none == pytest.approx(320.0)
+    assert air_heat_j("dehumidifier", kg) - none == pytest.approx(290.0 + kg * config.latent_heat_vaporization_j_kg)
+
+
+def test_vapor_balance_closes_while_the_dehumidifier_runs():
+    config = replace(config_from_netzero_facility(load_facility(FACILITIES["extended"])),
+                     default_weather=WeatherPoint(outdoor_temperature_c=20.0, relative_humidity_pct=95.0))
+    removed = []
+    for on in (0.0, 15.0):
+        env = HydroponicEnvironment(config)
+        env.reset(seed=0)
+        total = 0.0
+        for _ in range(8):
+            r = env.step({"dehumidifier": on, "main_pump": 15.0, "oxygen_pump": 15.0})
+            assert abs(r.info["diagnostics"]["vapor_balance_residual_kg"]) < 1e-9
+            total += r.info["resources"]["vapor_removed_by_dehumidifier_kg"]
+        removed.append((total, env.state.air_humidity_ratio_kg_kg))
+    assert removed[0][0] == 0.0 and 0.0 < removed[1][0] <= 0.49 * 2
+    assert removed[1][1] < removed[0][1]
+
+
+def test_simple_light_rule():
+    noon, night = "2023-01-01T12:00:00", "2023-01-01T23:00:00"
+    assert simple_light(3.0, 12.0, 0.1, noon)
+    assert not simple_light(3.0, 12.0, 0.5, noon)        # enough sun
+    assert not simple_light(12.0, 12.0, 0.1, noon)       # enough light today
+    assert not simple_light(3.0, 12.0, 0.0, night)       # outside the photoperiod
+    assert not simple_light(None, 12.0, 0.1, noon)
+    assert simple_light(3.0, 12.0, 0.1, "2026-01-01T12:00:00Z")   # the clock of the synthetic weather
+
+
+def run_light_day(plan, day, sun_per_hour, dli_min=12.0):
+    """One day: returns (hours lit, final DLI)."""
+    dli, lit = 0.0, []
+    for h in range(24):
+        on, _ = plan.decide(dli, dli_min, 0.1, f"2023-01-{day:02d}T{h:02d}:00:00", 1.0)
+        if on:
+            lit.append(h)
+        dli += (sun_per_hour if 8 <= h < 16 else 0.0) + (plan.mol_per_hour if on else 0.0)
+    return lit, dli
+
+
+def test_light_plan_waits_for_the_sun_and_still_reaches_the_bound():
+    plan = LightPlan(200.0)                               # 0.72 mol/m2 per hour
+    run_light_day(plan, 1, 1.0)
+    lit, dli = run_light_day(plan, 2, 1.0)                # 8 from the sun, 4 missing
+    assert lit == list(range(15, 21)) and dli >= 12.0     # the last six hours of the photoperiod
+    lit, dli = run_light_day(plan, 3, 2.0)
+    assert dli >= 12.0 and len(lit) <= 1                  # a brighter day needs no lamp
+
+
+def test_controllers_never_dry_and_air_the_house_together(runs):
+    for result, _, device_set in runs:
+        if device_set == "extended":
+            for row in result.environment_trace:
+                action = row["action"]["feasible"]
+                assert not (action["dehumidifier"] > 0 and action["vent_fan"] > 0)
+
+
+def test_both_controllers_use_the_light(runs):
+    for result, _, device_set in runs:
+        if device_set == "extended":
+            assert any(row["action"]["feasible"]["grow_light"] > 0 for row in result.environment_trace)
+
+
+def test_four_runs_share_everything_but_controller_and_devices(runs, criteria):
+    data = build("t", "t", runs, criteria)
+    assert {(r["controller"], r["device_set"]) for r in data["runs"]} == {
+        (c, d) for c in ("standard", "adaptive") for d in ("basic", "extended")}
+
+
+def changed(runs, edit):
+    result, facility, device_set = runs[1]                # standard, extended
+    result = copy.copy(result)
+    result.episode_config = copy.deepcopy(result.episode_config)
+    edit(result.episode_config)
+    return [runs[0], (result, facility, device_set), *runs[2:]]
+
+
+@pytest.mark.parametrize("edit", [
+    lambda ec: ec["initial_state"]["actuator_output"].update(vent_fan=1.0),
+    lambda ec: ec["initial_state"]["actuator_on_seconds"].update(main_pump=5.0),
+    lambda ec: ec["initial_state"].update(air_temperature_c=10.0),
+    lambda ec: ec["config"]["equipment"][0].update(rated_power_w=1.0),
+    lambda ec: ec["config"].update(envelope_ua_w_k=1.0),
+])
+def test_a_hidden_difference_is_refused(runs, criteria, edit):
+    with pytest.raises(ValueError, match="condition"):
+        build("t", "t", changed(runs, edit), criteria)
+
+
+def test_the_state_of_an_added_device_is_not_a_difference(runs, criteria):
+    build("t", "t", changed(runs, lambda ec: None), criteria)

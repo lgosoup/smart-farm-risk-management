@@ -7,7 +7,7 @@ from typing import Mapping
 
 from . import photosynthesis
 from .equipment_data import (
-    DO_THETA, HP_COOL_COIL_HUMIDITY_KG_KG, HP_COOL_RATED_HUMIDITY_KG_KG, do_saturation_mg_l,
+    DEHUMIDIFIER_COIL_HUMIDITY_KG_KG, DEHUMIDIFIER_RATED_HUMIDITY_KG_KG, DO_THETA, HP_COOL_COIL_HUMIDITY_KG_KG, HP_COOL_RATED_HUMIDITY_KG_KG, do_saturation_mg_l,
 )
 from .config import EnvironmentConfig, EquipmentConfig, WeatherPoint
 from .state import PhysicalState
@@ -67,6 +67,18 @@ def _oxygen_step(do: float, do_sat: float, kla_per_hour: float, demand: float, d
     return max(0.0, value)
 
 
+def dehumidifier_removal_kg(state: PhysicalState, config: EnvironmentConfig, outputs: Mapping[str, float],
+                            equipment: Mapping[str, EquipmentConfig], dt_seconds: float) -> float:
+    """Water a dehumidifier condenses in this substep, from the air at its start."""
+    rated_kg = sum(item.effects_per_hour_at_full_output.get("dehumidifier_l_per_hour", 0.0) * outputs[equipment_id]
+                   for equipment_id, item in equipment.items()) * dt_seconds / 3600.0
+    excess_kg = (state.air_humidity_ratio_kg_kg - DEHUMIDIFIER_COIL_HUMIDITY_KG_KG) * config.effective_air_dry_mass_kg
+    if rated_kg <= 0 or excess_kg <= 0:
+        return 0.0
+    span_kg = (DEHUMIDIFIER_RATED_HUMIDITY_KG_KG - DEHUMIDIFIER_COIL_HUMIDITY_KG_KG) * config.effective_air_dry_mass_kg
+    return min(rated_kg, excess_kg * -math.expm1(-rated_kg / span_kg))
+
+
 def advance_rootzone_crop(
     state: PhysicalState,
     config: EnvironmentConfig,
@@ -75,6 +87,7 @@ def advance_rootzone_crop(
     equipment: Mapping[str, EquipmentConfig],
     dt_seconds: float,
     transpiration_l_per_hour: float,
+    dehumidified_kg: float = 0.0,
 ) -> dict[str, float]:
     """`transpiration_l_per_hour` is the whole-facility water actually taken from
     the reservoir (1 L = 1 kg of vapour). Air vapour uses it as is; the canopy
@@ -107,6 +120,8 @@ def advance_rootzone_crop(
     w1 = w0 + (rh_out - w0) * decay + vapor_added_kg / air_mass * phi
     w1 = max(0.0, w1)
     vapor_vented_kg = vapor_added_kg - (w1 - w0) * air_mass   # negative when outside air is wetter
+    dehumidified_kg = min(dehumidified_kg, w1 * air_mass)
+    w1 -= dehumidified_kg / air_mass
     # cooling coils: moisture falls towards the coil's saturation humidity, no faster than the rated latent capacity
     latent_capacity_w = sum(
         -item.heat_w(equipment_outputs[equipment_id], weather.outdoor_temperature_c)
@@ -247,6 +262,7 @@ def advance_rootzone_crop(
         "vapor_added_kg": vapor_added_kg,
         "vapor_vented_kg": vapor_vented_kg,
         "vapor_removed_by_cooling_kg": vapor_removed_kg,
+        "vapor_removed_by_dehumidifier_kg": dehumidified_kg,
         "vapor_storage_change_kg": vapor_storage_change_kg,
         **co2_flows,
         "do_saturation_mg_l": do_sat,

@@ -28,6 +28,7 @@ from .criteria import (
 )
 from .energy_estimate import CandidateEnergy, EnergyEstimator
 from .air_model import AirModel, OutdoorAir
+from .lighting import LightPlan, simple_light
 from .model import LearnedDynamics
 from .temperature_schedule import AirBand
 
@@ -47,6 +48,7 @@ SAFETY_KEY = (
 
 # simple controller: wait between heating and cooling, and the distance outside the band that ends it
 CHANGEOVER_WAIT_H = 1.0
+CLIMATE_KINDS = ("heat", "backup", "cool", "fan", "dry")
 FAR_OUTSIDE_C = 3.0
 # heat pump run time per interval: size of one step, and how far inside the band it steps down
 STEP_SHARE = 1.0 / 3.0
@@ -59,6 +61,8 @@ AIR_CRITERIA = {"air": ("air_temperature",), "humidity": ("air_temperature", "va
 # differs). There, sums closer than 0.1 count as equal: over the weights 1 + 0.5 + 0.5 that is 5 %
 # of a range width, e.g. 0.25 degC of a 5 degC range (an assumption). The states of the older
 # model (water temperature, flow, EC, turbidity) are compared strictly again after it, before energy.
+# the dehumidifier is worth comparing from this far below the humidity limit
+DRYER_MARGIN_PCT = 10.0
 STAGE_TOLERANCE = {"danger_deviation": 1e-6, "deviation": 0.1, "learned_deviation": 1e-6}
 LEARNED_CRITERIA = tuple(name for name, role in PREDICTION_ROLES.items() if role == "learned")
 from .simulator import Climate
@@ -199,7 +203,7 @@ class ThresholdController(Controller):
         self.model = None
         self.criteria = Criteria.from_crop(crop)
         self._running: Dict[str, bool] = {}   # thermostat and humidistat contacts
-        self._climate_before: Dict[str, bool] = dict.fromkeys(("heat", "backup", "cool", "fan"), 0.0)
+        self._climate_before: Dict[str, bool] = dict.fromkeys(CLIMATE_KINDS, 0.0)
         self._heated_h = self._cooled_h = -math.inf
 
     def _contact(self, name: str, on: bool, off: bool) -> bool:
@@ -218,12 +222,13 @@ class ThresholdController(Controller):
         The heat pump also serves the water when it leaves its range, if the air allows it."""
         readings = readings_from_observation(obs)
         air, rh, water = readings["air"], readings["humidity"], readings["water_temperature"]
-        off = dict.fromkeys(("heat", "backup", "cool", "fan"), 0.0)
+        off = dict.fromkeys(CLIMATE_KINDS, 0.0)
         if air is None:
             self._running.clear()
             self._climate_before = off
             return off
         before = self._climate_before
+        has_dryer = any(d.type == "dehumidifier" and d.id not in self.unavailable for d in self.facility.devices)
         lo = band.lo if band.lo is not None else -math.inf
         hi = band.hi if band.hi is not None else math.inf
         w_lo, w_hi = self.criteria.bounds["water_temperature"]
@@ -254,6 +259,12 @@ class ThresholdController(Controller):
         out = {"heat": share("heat", heat, lo - air), "backup": float(heat and backup),
                "cool": share("cool", cool, air - hi),
                "fan": float(not heat and (vent or (humid and outdoor < air)))}
+        # a dehumidifier, where there is one, is the second stage of the humidistat: it runs when
+        # airing is not possible or was not enough, and never together with the fan
+        dry = has_dryer and humid and not vent and (not out["fan"] or before["fan"] > 0 or before["dry"] > 0)
+        out["dry"] = float(dry)
+        if dry:
+            out["fan"] = 0.0
         if heat:
             self._heated_h = now_h
         if cool:
@@ -276,8 +287,13 @@ class ThresholdController(Controller):
                 continue
             top = max(d.levels)
             mid = d.levels[len(d.levels) // 2]
+            if d.type == "grow_light":
+                if simple_light(_valid(obs).get("DLI"), (self.criteria.bounds.get("dli") or (None, None))[0],
+                                ctx.climate.sun(_at(ctx, 0)), ctx.timestamp):
+                    u[d.id] = top
+                continue
             if climate is not None:
-                kind = ("fan" if d.type == "ventilation_fan" else "backup" if d.type == "fuel_heater" else
+                kind = ("fan" if d.type == "ventilation_fan" else "dry" if d.type == "dehumidifier" else "backup" if d.type == "fuel_heater" else
                         "heat" if "air_temp_up" in d.functions else "cool" if "air_temp_down" in d.functions else None)
                 if kind is not None:
                     if climate[kind] > 0:
@@ -400,7 +416,7 @@ class FuzzyOptimizer(Controller):
             need.append("turbidity_down")
         if daylight is not None:
             readings = readings_from_observation(obs)
-            for name in ("air", "do"):
+            for name in ("air", "do", "humidity"):
                 needed_sign = self._needed_sign(name, readings.get(name), daylight)
                 for role, (target, sign) in CRITERIA_DIRECTIONS.items():
                     if target == name and sign == needed_sign and role not in need:
@@ -520,12 +536,29 @@ class FuzzyOptimizer(Controller):
                 aggravated.append(name)
         return {"aggravated": aggravated, "uncertain": uncertain}
 
+    def _light(self, obs, ctx) -> Tuple[Control, Optional[Dict[str, object]]]:
+        """Grow light level, decided by the daily light plan before the other devices."""
+        lamp = next((d for d in self.facility.devices if d.type == "grow_light" and d.id not in self.unavailable), None)
+        if lamp is None:
+            return {}, None
+        if self._light_plan is None:
+            raw = next(d for d in self.facility.raw["devices"] if d["id"] == lamp.id)
+            self._light_plan = LightPlan(raw["physical"]["effects_per_hour_at_full_output"]["led_ppfd_umol_m2_s"])
+        on, info = self._light_plan.decide(
+            _valid(obs).get("DLI"), (self.criteria.bounds.get("dli") or (None, None))[0],
+            ctx.climate.sun(_at(ctx, 0)), getattr(ctx, "timestamp", None), float(getattr(ctx, "step_h", 1.0)))
+        return {lamp.id: max(lamp.levels) if on else lamp.min_level}, info
+
+    _light_plan: Optional[LightPlan] = None
+
     def _allowed(self, control: Control) -> bool:
         """Operating rules shared with the simple controller: never heat and cool the air at the
-        same time, and burn fuel only when every available electric air heater runs in full."""
+        same time, never dry the air while airing the house, and burn fuel only when every available electric air heater runs in full."""
         on = [d for d in self.facility.devices if control.get(d.id, 0.0) > d.min_level]
         roles = {f for d in on for f in d.functions}
         if {"air_temp_up", "air_temp_down"} <= roles:
+            return False
+        if {"dehumidifier", "ventilation_fan"} <= {d.type for d in on}:
             return False
         if any(d.type == "fuel_heater" for d in on):
             return all(control.get(d.id, 0.0) >= max(d.levels) for d in self.facility.devices
@@ -816,7 +849,11 @@ class FuzzyOptimizer(Controller):
         needed = self.needed_functions(obs, daylight, clim.outdoor_temp(t))
         if "air" in predicted:   # its effect is predicted: every air device is worth comparing
             needed += [f for f in ("air_temp_up", "air_temp_down", "air_exchange") if f not in needed]
-        candidates = [c for c in self.facility.candidates(needed, self.unavailable) if self._allowed(c)]
+        humidity, humid_hi = readings.get("humidity"), (self.criteria.bounds.get("humidity") or (None, None))[1]
+        if "humidity" in predicted and humid_hi is not None and humidity > humid_hi - DRYER_MARGIN_PCT:
+            needed.append("humidity_down")
+        light_level, light_info = self._light(obs, ctx)
+        candidates = [{**c, **light_level} for c in self.facility.candidates(needed, self.unavailable) if self._allowed(c)]
         valid_now = _valid(obs)
         report = dict(self.facility.last_candidate_report)
         if not candidates:
@@ -941,6 +978,7 @@ class FuzzyOptimizer(Controller):
             "candidates": report,
             "precool": bool(plan),
             "safety": safety_info,
+            "light": light_info,
             "energy": _energy_info(settled, self.facility.energy_wh(u) / 1000.0),
         }
 

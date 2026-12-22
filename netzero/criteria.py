@@ -53,6 +53,7 @@ CRITERIA_DIRECTIONS: Dict[str, Tuple[str, int]] = {
     "air_temp_up": ("air", +1),
     "air_temp_down": ("air", -1),
     "oxygen_supply": ("do", +1),
+    "humidity_down": ("humidity", -1),
 }
 
 

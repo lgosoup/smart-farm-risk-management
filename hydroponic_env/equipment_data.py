@@ -46,6 +46,10 @@ HP_COOL_SHR = 0.76  # 0.70-0.82 over the table; one value keeps the model simple
 # humidity. 10 degC coil surface is assumed (7.6 g/kg).
 HP_COOL_RATED_HUMIDITY_KG_KG = 0.0105
 HP_COOL_COIL_HUMIDITY_KG_KG = 0.0076
+# Dehumidifier. Rated at 18.3 degC (65 degF) and 60 % RH (7.9 g/kg), the rating point assumed for
+# portable units; drier air gives less water, none below a 5 degC coil's saturation humidity (5.4 g/kg).
+DEHUMIDIFIER_RATED_HUMIDITY_KG_KG = 0.0079
+DEHUMIDIFIER_COIL_HUMIDITY_KG_KG = 0.0054
 
 # Fuel backup hot-air heater (appendix A 0.2). Diesel default.
 FUEL_EFFICIENCY = 0.75  # range 0.70-0.87 (E from L)

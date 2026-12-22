@@ -29,6 +29,8 @@ FUNCTIONS: Dict[str, Tuple[Optional[str], int]] = {
     "turbidity_down": ("turbidity", -1),
     "oxygen_supply": (None, 0),
     "air_exchange": (None, 0),
+    "humidity_down": ("RH", -1),
+    "light_up": ("DLI", +1),
 }
 
 # A direct role also serves these roles indirectly. Heat put into the air reaches
@@ -313,11 +315,27 @@ class Facility:
         return commands
 
 
-def load_facility(name_or_path: str | Path) -> Facility:
+def _read_profile(name_or_path: str | Path) -> Tuple[Path, Dict[str, object]]:
+    """A profile with "extends" is that basic profile plus "add_devices", nothing else."""
     p = Path(name_or_path)
     if not p.suffix:
         p = FACILITIES_DIR / f"{name_or_path}.json"
     data = json.loads(p.read_text(encoding="utf-8"))
+    if "extends" not in data:
+        return p, data
+    unknown = set(data) - {"extends", "add_devices", "facility_id", "name", "description"}
+    if unknown:
+        raise ValueError(f"facility {p.stem}: an extended profile may only add devices, not {sorted(unknown)}")
+    basic = _read_profile(p.parent / f"{data['extends']}.json")[1]
+    ids = [d["id"] for d in [*basic["devices"], *data["add_devices"]]]
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"facility {p.stem}: an added device repeats a basic one")
+    return p, {**basic, "basic_facility_id": basic["facility_id"], "facility_id": data["facility_id"], "name": data["name"],
+               "description": data["description"], "devices": basic["devices"] + data["add_devices"]}
+
+
+def load_facility(name_or_path: str | Path) -> Facility:
+    p, data = _read_profile(name_or_path)
     devices = [Device.from_dict(d) for d in data.get("devices", [])]
     # a group whose members must all run (min_level > 0) can never satisfy exclusivity
     forced: Dict[str, List[str]] = {}
@@ -340,10 +358,7 @@ def load_facility(name_or_path: str | Path) -> Facility:
 
 def simulator_truth(name_or_path: str | Path) -> Dict[str, object]:
     """Hidden physical parameters of a facility. Only the simulator reads this."""
-    p = Path(name_or_path)
-    if not p.suffix:
-        p = FACILITIES_DIR / f"{name_or_path}.json"
-    data = json.loads(p.read_text(encoding="utf-8"))
+    data = _read_profile(name_or_path)[1]
     return dict(data.get("simulator_truth") or {})
 
 

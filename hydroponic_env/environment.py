@@ -12,7 +12,7 @@ from .actions import Action
 from .config import EnvironmentConfig, EquipmentConfig, GridPoint, WeatherPoint
 from .energy import dispatch_power
 from .observations import Observation, StepResult
-from .rootzone import advance_rootzone_crop, humidity_ratio_from_rh, transpiration_demand_l_per_hour
+from .rootzone import advance_rootzone_crop, dehumidifier_removal_kg, humidity_ratio_from_rh, transpiration_demand_l_per_hour
 from .state import PhysicalState
 
 ActionInput = Union[Action, Mapping[str, float]]
@@ -510,7 +510,8 @@ class HydroponicEnvironment:
             resource_deltas["liquid_discharge_l"] = resource_deltas.get("liquid_discharge_l", 0.0) + liquid_out_l + overflow
             resource_deltas["overflow_l"] = overflow_l
 
-            self._advance_physics(active_weather, outputs, equipment, dt_seconds, actual_transpiration)
+            dehumidified_kg = dehumidifier_removal_kg(state, self.config, outputs, equipment, dt_seconds)
+            self._advance_physics(active_weather, outputs, equipment, dt_seconds, actual_transpiration, dehumidified_kg)
             # sync protection with the volume this substep left behind, so the state at
             # the end of the interval is right; the substep's delivered output stays as is
             if self._update_pump_protection():
@@ -520,14 +521,16 @@ class HydroponicEnvironment:
             if state.pump_protected or state.reservoir_volume_l <= 0.0:
                 state.flow_ratio = 0.0  # nothing to circulate
             rootzone_info = advance_rootzone_crop(
-                state, self.config, active_weather, outputs, equipment, dt_seconds, actual_transpiration
+                state, self.config, active_weather, outputs, equipment, dt_seconds, actual_transpiration,
+                dehumidified_kg,
             )
             totals["condensate_kg"] += rootzone_info["condensate_kg"]
-            for key in ("vapor_added_kg", "vapor_vented_kg", "vapor_removed_by_cooling_kg",
+            for key in ("vapor_added_kg", "vapor_vented_kg", "vapor_removed_by_cooling_kg", "vapor_removed_by_dehumidifier_kg",
                         "co2_uptake_kg", "co2_respired_kg", "co2_vented_kg"):
                 resource_deltas[key] = resource_deltas.get(key, 0.0) + rootzone_info[key]
             vapor_residual += (rootzone_info["vapor_added_kg"] - rootzone_info["vapor_vented_kg"]
                                - rootzone_info["vapor_removed_by_cooling_kg"]
+                               - rootzone_info["vapor_removed_by_dehumidifier_kg"]
                                - rootzone_info["condensate_kg"] - rootzone_info["vapor_storage_change_kg"])
             co2_residual += (rootzone_info["co2_respired_kg"] - rootzone_info["co2_uptake_kg"]
                              - rootzone_info["co2_vented_kg"] - rootzone_info["co2_storage_change_kg"])
@@ -820,6 +823,7 @@ class HydroponicEnvironment:
         equipment: Mapping[str, EquipmentConfig],
         dt_seconds: float,
         transpiration_l_per_hour: float,
+        dehumidified_kg: float = 0.0,
     ) -> None:
         state = self._require_state()
         dt_hours = dt_seconds / 3600.0
@@ -841,6 +845,8 @@ class HydroponicEnvironment:
                 - transpiration_l_per_hour / 3600.0 * self.config.latent_heat_vaporization_j_kg)
         else:
             air_source_w = self.config.air_solar_gain_m2 * weather.solar_w_m2
+        # heat of condensation given off by a dehumidifier (its electricity is counted as waste heat)
+        air_source_w += dehumidified_kg * self.config.latent_heat_vaporization_j_kg / dt_seconds
         water_device_w = 0.0
         for equipment_id, item in equipment.items():
             output = outputs[equipment_id]
