@@ -142,3 +142,52 @@ def test_environment_reports_co2_with_its_unit():
     from netzero.tests.test_module_contracts import _run
     values = _run("A").environment_trace[0]["observation"]["values"]
     assert SIGNAL_UNITS["CO2"] == "ppm" and 300.0 < values["CO2"] < 600.0
+
+
+class _FixedAir:
+    """Air model stand-in: the prediction is a given function of the control."""
+
+    def __init__(self, humidity):
+        self.humidity = humidity
+
+    def ready(self, _):
+        return True
+
+    def predict_air(self, readings, u, outdoor, sun):
+        return {"air_temperature": 20.0, "RH": self.humidity(u), "CO2": 420.0}
+
+
+def _water(ctrl, value):
+    """Fix the predicted water temperature as a function of the control."""
+    predict = ctrl.model.predict
+    ctrl.model.predict = lambda x, u, *rest: {**predict(x, u, *rest), "water_temperature": value(u), "flow_ratio": 1.0}
+
+
+def test_a_cheap_candidate_outside_the_crop_range_never_beats_one_inside():
+    """4 % of the range past the humidity limit is within the tolerance, yet it must lose."""
+    c = _adaptive()
+    _water(c, lambda u: 24.0)
+    c.air = _FixedAir(lambda u: 74.0 if u["heat_pump_cool"] == FULL else 75.8)
+    u, info = c.decide(_obs(air_temperature=20.0, CO2=420.0), _ctx())
+    assert u["heat_pump_cool"] == FULL                       # the dearest way, but the only one inside
+    assert info["safety"]["key"]["crop_range_missed"] == 0
+    # when nobody can keep the range, so small a difference is left to energy
+    c = _adaptive()
+    _water(c, lambda u: 24.0)
+    c.air = _FixedAir(lambda u: 76.0 if u["heat_pump_cool"] == FULL else 76.8)
+    u, info = c.decide(_obs(air_temperature=20.0, CO2=420.0), _ctx())
+    assert u["heat_pump_cool"] == 0 and info["safety"]["key"]["crop_range_missed"] == 1
+
+
+def test_water_temperature_is_still_compared_strictly_before_energy():
+    c = _adaptive()
+    _water(c, lambda u: 27.50 if u["heat_pump_cool"] == FULL else 27.55)
+    c.air = _FixedAir(lambda u: 60.0)
+    u, _ = c.decide(_obs(water_temperature=27.6, air_temperature=20.0, CO2=420.0), _ctx())
+    assert u["heat_pump_cool"] == FULL
+
+
+def test_a_band_of_one_point_does_not_inflate_the_deviation():
+    criteria = make_controller("D", _greenhouse(), get_crop_model("basil")).crop_criteria
+    point = criteria.with_air_band(23.5, 23.5).evaluate({"air": 23.4}, daylight=False, names=("air",))
+    assert point.normalized["air"] == pytest.approx(0.1 / 6.0)   # width of the crop's 18-24 range

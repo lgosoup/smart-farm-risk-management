@@ -37,8 +37,10 @@ SAFETY_KEY = (
     "predicted_dangers",
     "danger_deviation",
     "aggravated_observed",
+    "crop_range_missed",
     "predicted_outside",
     "deviation",
+    "learned_deviation",
     "unaddressed_observed",
     "uncertain_actions",
 )
@@ -52,13 +54,12 @@ STEP_DOWN_C = 1.0
 
 # criteria predicted by the air model -> (its variables, all needed)
 AIR_CRITERIA = {"air": ("air_temperature",), "humidity": ("air_temperature", "vapor_g_kg")}
-# Danger stages are strict. Inside the danger lines, candidates whose summed deviation differs by
-# less than this count as equal and energy decides. 0.1 over the weights 1 + 0.5 + 0.5 is 5 % of a
-# range width, e.g. 0.25 degC of a 5 degC range (an assumption, below what a grower would act on).
-STAGE_TOLERANCE = {"danger_deviation": 1e-6, "deviation": 0.1}
-# Judged by the size of the deviation, not by the count of states outside: the air crosses the
-# edge of its narrow time-of-day band all the time, and a count would treat 0.01 degC as a whole step.
-COUNTED_BY_SIZE = frozenset(AIR_CRITERIA)
+# Every stage is strict except "deviation". It is reached with different values only when no
+# candidate keeps the crop's own ranges, or among those that do (then only the narrower air band
+# differs). There, sums closer than 0.1 count as equal: over the weights 1 + 0.5 + 0.5 that is 5 %
+# of a range width, e.g. 0.25 degC of a 5 degC range (an assumption). The states of the older
+# model (water temperature, flow, EC, turbidity) are compared strictly again after it, before energy.
+STAGE_TOLERANCE = {"danger_deviation": 1e-6, "deviation": 0.1, "learned_deviation": 1e-6}
 LEARNED_CRITERIA = tuple(name for name, role in PREDICTION_ROLES.items() if role == "learned")
 from .simulator import Climate
 
@@ -547,11 +548,14 @@ class FuzzyOptimizer(Controller):
         1 predicted danger lines crossed + observed danger states left unaddressed,
         2 normalised deviation of the predicted states past a danger line,
         3 observed outside states it pushes further out,
-        4 predicted states outside the bounds,
-        5 their normalised deviation (later steps weigh 0.5),
-        6 observed violations of unpredicted states it does not push back,
-        7 direct actions on states whose reading or direction is unknown."""
+        4 whether any predicted state leaves the crop's own range (not the narrower air band),
+        5 predicted water, flow, EC and turbidity outside their bounds (count),
+        6 normalised deviation of all predicted states (later steps weigh 0.5), with a tolerance,
+        7 the part of water, flow, EC and turbidity in it, strict,
+        8 observed violations of unpredicted states it does not push back,
+        9 direct actions on states whose reading or direction is unknown."""
         dangers, outside, dev, danger_dev = set(), set(), 0.0, 0.0
+        learned_dev, crop_missed = 0.0, False
         for k, x in enumerate(states):
             r = dict(readings)
             for name in predicted:
@@ -560,7 +564,10 @@ class FuzzyOptimizer(Controller):
             res = self.criteria.evaluate(r, daylight=daylight, names=predicted)
             dangers |= res.dangers
             outside |= res.outside
-            dev += (1.0 if k == 0 else 0.5) * sum(res.normalized.values())
+            weight = 1.0 if k == 0 else 0.5
+            dev += weight * sum(res.normalized.values())
+            learned_dev += weight * sum(v for n, v in res.normalized.items() if n in LEARNED_CRITERIA)
+            crop_missed |= bool(self.crop_criteria.evaluate(r, daylight=daylight, names=predicted).outside)
             # size past the danger line itself, not past the optimal range
             danger_dev += (1.0 if k == 0 else 0.5) * sum(
                 self.criteria.danger_excess(n, float(r[n]), daylight) for n in res.dangers)
@@ -575,14 +582,16 @@ class FuzzyOptimizer(Controller):
         actions = self._observed_actions(control, readings, observed, daylight, outdoor)
         # the size of the effect is known for a predicted state, so its direction alone no longer
         # ranks a candidate - except in observed danger, which nothing may push further out
-        aggravated = [n for n in actions["aggravated"] if n not in predicted or n in observed.dangers]
+        aggravated = [n for n in actions["aggravated"] if n not in AIR_CRITERIA or n not in predicted or n in observed.dangers]
         key = (
             sum(1 for n in aggravated if n in observed.dangers),
             len(dangers) + len(unaddressed_dangers),
             round(danger_dev, 4),
             len(aggravated),
-            len(outside - COUNTED_BY_SIZE),
+            int(crop_missed),
+            len(outside & set(LEARNED_CRITERIA)),
             round(dev, 4),
+            round(learned_dev, 4),
             len(unaddressed),
             len(actions["uncertain"]),
         )
@@ -843,7 +852,7 @@ class FuzzyOptimizer(Controller):
         stages = []
         for i, stage in enumerate(SAFETY_KEY):
             best = min(row[3][i] for row in pool)
-            kept = [row for row in pool if row[3][i] <= best + STAGE_TOLERANCE.get(stage, 0)]
+            kept = [row for row in pool if row[3][i] <= best + STAGE_TOLERANCE.get(stage, 0) + 1e-12]
             if len(kept) < len(pool):
                 stages.append({"stage": stage, "removed": len(pool) - len(kept), "kept": len(kept)})
             pool = kept
@@ -902,7 +911,7 @@ class FuzzyOptimizer(Controller):
         if safety_key[3] > safety_key[0]:
             reasons.append("모든 후보가 관측된 범위 이탈을 키움: 악화가 가장 적은 후보 선택 ("
                            + ", ".join(safety_detail["aggravated"]) + ")")
-        if safety_key[4] > 0:
+        if safety_detail["outside"]:
             reasons.append("모든 후보가 기준 범위 밖으로 예측됨: 이탈이 가장 작은 후보 선택 ("
                            + ", ".join(safety_detail["outside"]) + ")")
         if safety_detail["uncertain_actions"]:

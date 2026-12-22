@@ -86,6 +86,11 @@ class CriteriaResult:
 class Criteria:
     bounds: Mapping[str, Bounds]
     limits: Mapping[str, object] = field(default_factory=dict)
+    # width a deviation is divided by, where it is not the width of the bounds themselves
+    scales: Mapping[str, float] = field(default_factory=dict)
+
+    def scale(self, resolved: str) -> float:
+        return self.scales.get(resolved) or _scale(self.bounds[resolved])
 
     @classmethod
     def from_crop(cls, crop) -> "Criteria":
@@ -109,8 +114,10 @@ class Criteria:
 
     def with_air_band(self, lo: Optional[float], hi: Optional[float]) -> "Criteria":
         """The same criteria with the air bounds narrowed to a control band. For controllers
-        only: the safety evaluation keeps the crop's own bounds. Danger lines are unchanged."""
-        return Criteria({**self.bounds, "air_day": (lo, hi), "air_night": (lo, hi)}, self.limits)
+        only: the safety evaluation keeps the crop's own bounds. Danger lines are unchanged, and a
+        deviation is still measured in widths of the crop's range (the band can be a single point)."""
+        return Criteria({**self.bounds, "air_day": (lo, hi), "air_night": (lo, hi)}, self.limits,
+                        {name: self.scale(name) for name in ("air_day", "air_night") if name in self.bounds})
 
     @staticmethod
     def air_name(daylight: bool) -> str:
@@ -160,7 +167,7 @@ class Criteria:
                 d = deviation(float(value), self.bounds[resolved])
                 if d > 0:
                     dev[name] = d
-                    norm[name] = d / _scale(self.bounds[resolved])
+                    norm[name] = d / self.scale(resolved)
             if self.is_danger(resolved, float(value)):
                 dangers.add(name)
         return CriteriaResult(dev, norm, frozenset(dangers), frozenset(missing))

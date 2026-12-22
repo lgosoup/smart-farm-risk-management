@@ -114,7 +114,7 @@ def test_light_aggregates_are_kept_without_the_trace():
     assert summary["decisions"] == steps and sum(summary["mode"].values()) == steps
     assert set(summary["safety_key_nonzero"]) <= {
         "aggravated_observed_dangers", "predicted_dangers", "danger_deviation", "aggravated_observed",
-        "predicted_outside", "deviation", "unaddressed_observed", "uncertain_actions"}
+        "crop_range_missed", "predicted_outside", "deviation", "learned_deviation", "unaddressed_observed", "uncertain_actions"}
     rls = ec["rls_diagnostics"]
     assert {"water_temperature", "EC", "_transitions"} <= set(rls)
     assert "guard_rejected" in rls["EC"]
