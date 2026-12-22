@@ -12,7 +12,7 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .facility import Control, Facility, FUNCTIONS
+from .facility import Control, Facility, FUNCTIONS, shade_fractions
 from .fuzzy import CropModel
 from .grid import GridProfile
 from .criteria import (
@@ -28,7 +28,7 @@ from .criteria import (
 )
 from .energy_estimate import CandidateEnergy, EnergyEstimator
 from .air_model import AirModel, OutdoorAir
-from .lighting import LightPlan, simple_light
+from .lighting import LightPlan, simple_light, simple_shade
 from .model import LearnedDynamics
 from .temperature_schedule import AirBand
 
@@ -64,6 +64,7 @@ AIR_CRITERIA = {"air": ("air_temperature",), "humidity": ("air_temperature", "va
 # the dehumidifier joins the comparison from this far below the humidity limit; it only widens the
 # choice (assumed value)
 DRYER_MARGIN_PCT = 10.0
+SHADE_MARGIN_C = 1.0
 STAGE_TOLERANCE = {"danger_deviation": 1e-6, "deviation": 0.1, "learned_deviation": 1e-6}
 LEARNED_CRITERIA = tuple(name for name, role in PREDICTION_ROLES.items() if role == "learned")
 from .simulator import Climate
@@ -212,6 +213,10 @@ class ThresholdController(Controller):
         self._running[name] = on or (self._running.get(name, False) and not off)
         return self._running[name]
 
+    def _low_fan(self) -> float:
+        fans = [d for d in self.facility.devices if d.type == "ventilation_fan" and d.id not in self.unavailable]
+        return min((min(v for v in d.levels if v > 0) / max(d.levels) for d in fans), default=1.0)
+
     def _climate_rules(self, obs: Mapping[str, float], outdoor: float, band: AirBand,
                        now_h: float) -> Dict[str, float]:
         """Share of the interval each device kind runs (0 to 1).
@@ -238,7 +243,7 @@ class ThresholdController(Controller):
         heat = self._contact("heat", air < lo, air > lo + 2.0 * STEP_DOWN_C)
         backup = self._contact("backup", air < lo - 2.0 and before["heat"] >= 1.0, air > lo)
         vent = self._contact("vent", air > hi and fresh, air < hi - 1.0 or not fresh)
-        cool = self._contact("cool", air > hi + 1.0 and before["fan"] > 0 if fresh else air > hi, air < hi - 2.0 * STEP_DOWN_C)
+        cool = self._contact("cool", air > hi + 1.0 and before["fan"] >= 1.0 if fresh else air > hi, air < hi - 2.0 * STEP_DOWN_C)
         humid = rh is not None and rh_hi is not None and self._contact("humid", rh > rh_hi, rh < rh_hi - 5.0)
         heat = heat or (w_lo is not None and water < w_lo and air < hi and not cool)
         cool = not heat and (cool or (w_hi is not None and water > w_hi and air > lo + 1.0))
@@ -259,7 +264,10 @@ class ThresholdController(Controller):
 
         out = {"heat": share("heat", heat, lo - air), "backup": float(heat and backup),
                "cool": share("cool", cool, air - hi),
-               "fan": float(not heat and (vent or (humid and outdoor < air)))}
+               "fan": 0.0}
+        # two-speed fan: low for humidity and as the first step against heat, then high
+        if not heat and (vent or (humid and outdoor < air)):
+            out["fan"] = 1.0 if vent and (air > hi + 1.0 or before["fan"] > 0) else self._low_fan()
         # a dehumidifier, where there is one, is the second stage of the humidistat: it runs when
         # airing is not possible or was not enough, and never together with the fan
         dry = has_dryer and humid and not vent and (not out["fan"] or before["fan"] > 0 or before["dry"] > 0)
@@ -288,6 +296,12 @@ class ThresholdController(Controller):
                 continue
             top = max(d.levels)
             mid = d.levels[len(d.levels) // 2]
+            if d.type == "shade_curtain":
+                self._running["shade"] = simple_shade(
+                    _valid(obs).get("DLI"), (self.criteria.bounds.get("dli") or (None, None))[0],
+                    ctx.climate.sun(_at(ctx, 0)), self._running.get("shade", False))
+                u[d.id] = top if self._running["shade"] else 0.0
+                continue
             if d.type == "grow_light":
                 if simple_light(_valid(obs).get("DLI"), (self.criteria.bounds.get("dli") or (None, None))[0],
                                 ctx.climate.sun(_at(ctx, 0)), ctx.timestamp):
@@ -537,18 +551,32 @@ class FuzzyOptimizer(Controller):
                 aggravated.append(name)
         return {"aggravated": aggravated, "uncertain": uncertain}
 
-    def _light(self, obs, ctx) -> Tuple[Control, Optional[Dict[str, object]]]:
-        """Grow light level, decided by the daily light plan before the other devices."""
-        lamp = next((d for d in self.facility.devices if d.type == "grow_light" and d.id not in self.unavailable), None)
-        if lamp is None:
-            return {}, None
+    def _light(self, obs, ctx) -> Tuple[Control, str, Optional[Dict[str, object]]]:
+        """Fixed levels of the grow light and the curtain, whether the curtain is free, and why.
+        The daily light plan decides before the other devices are compared."""
+        def device(kind: str):
+            return next((d for d in self.facility.devices if d.type == kind and d.id not in self.unavailable), None)
+
+        lamp, curtain = device("grow_light"), device("shade_curtain")
+        if lamp is None and curtain is None:
+            return {}, "open", None
         if self._light_plan is None:
-            raw = next(d for d in self.facility.raw["devices"] if d["id"] == lamp.id)
-            self._light_plan = LightPlan(raw["physical"]["effects_per_hour_at_full_output"]["led_ppfd_umol_m2_s"])
-        on, info = self._light_plan.decide(
-            _valid(obs).get("DLI"), (self.criteria.bounds.get("dli") or (None, None))[0],
-            ctx.climate.sun(_at(ctx, 0)), getattr(ctx, "timestamp", None), float(getattr(ctx, "step_h", 1.0)))
-        return {lamp.id: max(lamp.levels) if on else lamp.min_level}, info
+            raw = {d["id"]: d for d in self.facility.raw["devices"]}
+            self._light_plan = LightPlan(
+                raw[lamp.id]["physical"]["effects_per_hour_at_full_output"]["led_ppfd_umol_m2_s"] if lamp else 0.0,
+                shade_fractions(self.facility)[curtain.id] if curtain else 0.0)
+        step_h, last = float(getattr(ctx, "step_h", 1.0)), self.prev or {}
+        self._light_plan.note(lamp is not None and last.get(lamp.id, 0.0) > 0,
+                              last.get(curtain.id, 0.0) / max(curtain.levels) if curtain is not None else 0.0, step_h)
+        dli_min, dli_max = self.criteria.bounds.get("dli") or (None, None)
+        on, position, info = self._light_plan.decide(
+            _valid(obs).get("DLI"), dli_min, dli_max, ctx.climate.sun(_at(ctx, 0)), getattr(ctx, "timestamp", None), step_h)
+        fixed: Control = {}
+        if lamp is not None:
+            fixed[lamp.id] = max(lamp.levels) if on else lamp.min_level
+        if curtain is not None:
+            fixed[curtain.id] = max(curtain.levels) if position == "closed" else 0.0
+        return fixed, position, info
 
     _light_plan: Optional[LightPlan] = None
 
@@ -853,7 +881,12 @@ class FuzzyOptimizer(Controller):
         humidity, humid_hi = readings.get("humidity"), (self.criteria.bounds.get("humidity") or (None, None))[1]
         if "humidity" in predicted and humid_hi is not None and humidity > humid_hi - DRYER_MARGIN_PCT:
             needed.append("humidity_down")
-        light_level, light_info = self._light(obs, ctx)
+        light_level, position, light_info = self._light(obs, ctx)
+        air_hi = self.criteria.bounds[self.criteria.resolve("air", daylight)][1]
+        if position == "free" and air_hi is not None and readings.get("air") is not None \
+                and readings["air"] > air_hi - SHADE_MARGIN_C:
+            needed.append("shading")   # light to spare on a warm day: compare with and without shade
+            light_level = {k: v for k, v in light_level.items() if self.facility.device(k).type != "shade_curtain"}
         candidates = [{**c, **light_level} for c in self.facility.candidates(needed, self.unavailable) if self._allowed(c)]
         valid_now = _valid(obs)
         report = dict(self.facility.last_candidate_report)

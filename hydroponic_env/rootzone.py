@@ -67,6 +67,14 @@ def _oxygen_step(do: float, do_sat: float, kla_per_hour: float, demand: float, d
     return max(0.0, value)
 
 
+def sunlight_w_m2(weather: WeatherPoint, outputs: Mapping[str, float], equipment: Mapping[str, EquipmentConfig]) -> float:
+    """Outdoor sunlight left after the outside shade curtains."""
+    sun = weather.solar_w_m2
+    for equipment_id, item in equipment.items():
+        sun *= 1.0 - item.effects_per_hour_at_full_output.get("shade_fraction", 0.0) * outputs[equipment_id]
+    return sun
+
+
 def dehumidifier_removal_kg(state: PhysicalState, config: EnvironmentConfig, outputs: Mapping[str, float],
                             equipment: Mapping[str, EquipmentConfig], dt_seconds: float) -> float:
     """Water a dehumidifier condenses in this substep, from the air at its start."""
@@ -142,7 +150,7 @@ def advance_rootzone_crop(
     state.air_humidity_ratio_kg_kg = min(w1, saturation_ratio)
     vapor_storage_change_kg = (state.air_humidity_ratio_kg_kg - w_start) * air_mass
 
-    ppfd_sun = (weather.solar_w_m2 * config.cover_solar_transmittance
+    ppfd_sun = (sunlight_w_m2(weather, equipment_outputs, equipment) * config.cover_solar_transmittance
                 * config.solar_par_fraction * config.par_to_ppfd_umol_per_j)
     ppfd_led = sum(
         item.effects_per_hour_at_full_output.get("led_ppfd_umol_m2_s", 0.0) * equipment_outputs[equipment_id]

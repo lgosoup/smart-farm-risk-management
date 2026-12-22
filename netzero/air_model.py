@@ -21,7 +21,7 @@ import numpy as np
 
 from hydroponic_env.rootzone import humidity_ratio_from_rh, relative_humidity_pct
 
-from .facility import Facility
+from .facility import Facility, shade_fractions
 from .model import BOUNDS, NOISE_SD, LearnedDynamics, _VarModel
 
 AIR_VARS = ("air_temperature", "vapor_g_kg", "CO2")
@@ -79,6 +79,7 @@ class AirModel(LearnedDynamics):
         self.facility, self.models = facility, {}
         scale = float(facility.step_minutes) / 15.0
         self._full = {d.id: max(max(d.levels), 1e-9) for d in facility.devices}
+        self._shade = shade_fractions(facility)
         devices = [(kind, d.id) for d in facility.devices for kind in [_kind(d)] if kind]
         for var in AIR_VARS:
             priors = _PRIORS[var]
@@ -105,6 +106,8 @@ class AirModel(LearnedDynamics):
         value = float(x[vm.var])
         difference = {"air_temperature": outdoor.temperature_c, "vapor_g_kg": outdoor.vapor_g_kg,
                       "CO2": outdoor.co2_ppm}[vm.var] - value
+        for curtain, fraction in self._shade.items():
+            sun *= 1.0 - fraction * float(u.get(curtain, 0.0)) / self._full[curtain]
         out = []
         for kind, dev in vm.features:
             share = float(u.get(dev, 0.0)) / self._full[dev] if dev else 0.0

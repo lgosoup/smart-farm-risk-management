@@ -12,7 +12,7 @@ from .actions import Action
 from .config import EnvironmentConfig, EquipmentConfig, GridPoint, WeatherPoint
 from .energy import dispatch_power
 from .observations import Observation, StepResult
-from .rootzone import advance_rootzone_crop, dehumidifier_removal_kg, humidity_ratio_from_rh, transpiration_demand_l_per_hour
+from .rootzone import advance_rootzone_crop, dehumidifier_removal_kg, humidity_ratio_from_rh, sunlight_w_m2, transpiration_demand_l_per_hour
 from .state import PhysicalState
 
 ActionInput = Union[Action, Mapping[str, float]]
@@ -841,13 +841,14 @@ class HydroponicEnvironment:
         )
         ventilation_ua = c_vent * air_exchange_per_hour / 3600.0
         air_ua = self.config.envelope_ua_w_k + ventilation_ua
+        sun_w_m2 = sunlight_w_m2(weather, outputs, equipment)
         if self.config.solar_floor_area_m2 is not None:
             # sun through the cover, less the part transpiration carries off as vapour
             air_source_w = (
-                self.config.cover_solar_transmittance * weather.solar_w_m2 * self.config.solar_floor_area_m2
+                self.config.cover_solar_transmittance * sun_w_m2 * self.config.solar_floor_area_m2
                 - transpiration_l_per_hour / 3600.0 * self.config.latent_heat_vaporization_j_kg)
         else:
-            air_source_w = self.config.air_solar_gain_m2 * weather.solar_w_m2
+            air_source_w = self.config.air_solar_gain_m2 * sun_w_m2
         # heat of condensation given off by a dehumidifier (its electricity is counted as waste heat)
         air_source_w += dehumidified_kg * self.config.latent_heat_vaporization_j_kg / dt_seconds
         water_device_w = 0.0

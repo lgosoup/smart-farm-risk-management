@@ -31,6 +31,7 @@ FUNCTIONS: Dict[str, Tuple[Optional[str], int]] = {
     "air_exchange": (None, 0),
     "humidity_down": ("RH", -1),
     "light_up": ("DLI", +1),
+    "shading": (None, 0),
 }
 
 # A direct role also serves these roles indirectly. Heat put into the air reaches
@@ -354,6 +355,15 @@ def load_facility(name_or_path: str | Path) -> Facility:
         prior_thermal_coupling=float(data.get("prior_thermal_coupling", 0.1)),
         raw=data,
     )
+
+
+def shade_fractions(facility: Facility) -> Dict[str, float]:
+    """Share of the sunlight each curtain stops when closed (its data sheet)."""
+    out = {}
+    for d in facility.raw.get("devices") or []:
+        if d.get("type") == "shade_curtain" and any(x.id == d["id"] for x in facility.devices):
+            out[str(d["id"])] = float(d["physical"]["effects_per_hour_at_full_output"]["shade_fraction"])
+    return out
 
 
 def simulator_truth(name_or_path: str | Path) -> Dict[str, object]:

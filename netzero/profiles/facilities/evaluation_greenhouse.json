@@ -127,23 +127,37 @@
     },
     {
       "id": "vent_fan",
-      "name": "Ventilation fan",
+      "name": "Ventilation fan (1800 m3/h, two speeds)",
       "type": "ventilation_fan",
       "functions": [
         "air_exchange",
         "water_temp_down"
       ],
       "unit": "min",
-      "levels": [
-        0,
-        60
-      ],
-      "power_w": 12,
+      "levels": [0, 10, 60],
+      "power_w": 90,
+      "airflow_m3_h": 1800,
+      "sizing_note": "One air change per minute for 30 m3, a common summer rule. 1059 cfm at an assumed 11.5 cfm/W = 92 W. The low speed gives one sixth of the air for one sixth of the power (assumed).",
       "effects": {
         "water_temperature": {
           "model": "exchange",
           "prior": 0.003
         }
+      }
+    },
+    {
+      "id": "shade_curtain",
+      "name": "Outside shade curtain (60 % shade)",
+      "type": "shade_curtain",
+      "functions": ["shading"],
+      "unit": "min",
+      "levels": [0, 60],
+      "power_w": 0,
+      "sizing_note": "Level = minutes closed. 50 to 60 % shade is advised for high light (MSU Extension, Maximizing curtains). Outside, so the stopped sunlight does not heat the house. The motor runs a few minutes a day; its electricity is not counted.",
+      "physical": {
+        "effects_per_hour_at_full_output": {"shade_fraction": 0.6},
+        "effect_quality": "estimated",
+        "effect_source": "MSU Extension guidance 50-60 % shade; ideal outside screen assumed"
       }
     },
     {

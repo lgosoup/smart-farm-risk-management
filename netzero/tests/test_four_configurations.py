@@ -15,7 +15,7 @@ from netzero.experiment import run_physical_episode
 from netzero.facility import FACILITIES_DIR, load_facility
 from netzero.four_configurations import FACILITIES, RUNS
 from netzero.fuzzy import get_crop_model
-from netzero.lighting import LightPlan, simple_light
+from netzero.lighting import LightPlan, simple_light, simple_shade
 from netzero.power import GRIDS, SITES, consecutive_days
 from netzero.screen_data import build
 
@@ -219,7 +219,8 @@ def run_light_day(plan, day, sun_per_hour, dli_min=12.0):
     """One day: returns (hours lit, final DLI)."""
     dli, lit = 0.0, []
     for h in range(24):
-        on, _ = plan.decide(dli, dli_min, 0.1, f"2023-01-{day:02d}T{h:02d}:00:00", 1.0)
+        on, _, _ = plan.decide(dli, dli_min, 17.0, 0.1, f"2023-01-{day:02d}T{h:02d}:00:00", 1.0)
+        plan.note(on, 0.0, 1.0)
         if on:
             lit.append(h)
         dli += (sun_per_hour if 8 <= h < 16 else 0.0) + (plan.mol_per_hour if on else 0.0)
@@ -241,6 +242,70 @@ def test_light_plan_starts_earlier_on_a_day_duller_than_yesterday():
     run_light_day(plan, 2, 1.5)
     lit, dli = run_light_day(plan, 3, 0.75)               # half of yesterday's sun
     assert dli >= 12.0 and lit[0] < 12
+
+
+def run_shaded_day(plan, day, sun_per_hour, when_free=False):
+    """One day of the curtain alone: (hours closed, final DLI, positions)."""
+    dli, closed, positions = 0.0, [], []
+    for h in range(24):
+        sun = 0.9 if 8 <= h < 16 else 0.0
+        _, position, _ = plan.decide(dli, 12.0, 17.0, sun, f"2023-06-{day:02d}T{h:02d}:00:00", 1.0)
+        shut = position == "closed" or (position == "free" and when_free)
+        plan.note(False, float(shut), 1.0)
+        positions.append(position)
+        if shut:
+            closed.append(h)
+        dli += (sun_per_hour if sun else 0.0) * (0.4 if shut else 1.0)
+    return closed, dli, positions
+
+
+def test_curtain_plan_keeps_the_day_between_the_light_bounds():
+    for free in (False, True):
+        plan = LightPlan(0.0, 0.6)
+        run_shaded_day(plan, 1, 4.0, free)
+        closed, dli, _ = run_shaded_day(plan, 2, 4.0, free)      # 32 mol without a curtain
+        assert 12.0 <= dli <= 17.0 and closed
+    plan = LightPlan(0.0, 0.6)
+    run_shaded_day(plan, 1, 1.0)
+    closed, dli, positions = run_shaded_day(plan, 2, 1.0, True)  # 8 mol: the light is needed
+    assert closed == [] and set(positions) == {"open"} and dli == 8.0
+
+
+def test_the_plan_sees_the_sunlight_behind_a_closed_curtain():
+    plan = LightPlan(0.0, 0.6)
+    run_shaded_day(plan, 1, 4.0, True)
+    plan.decide(0.0, 12.0, 17.0, 0.0, "2023-06-02T00:00:00", 1.0)
+    assert max(plan._yesterday.values()) == pytest.approx(32.0)
+
+
+def test_simple_shade_rule():
+    assert simple_shade(3.0, 12.0, 0.8, False) and not simple_shade(3.0, 12.0, 0.6, False)
+    assert simple_shade(3.0, 12.0, 0.6, True) and not simple_shade(3.0, 12.0, 0.4, True)
+    assert simple_shade(12.0, 12.0, 0.1, False) and not simple_shade(12.0, 12.0, 0.0, True)   # enough light; night
+
+
+def test_curtain_stops_the_same_share_of_heat_and_of_crop_light():
+    config = config_from_netzero_facility(load_facility(FACILITIES["basic"]))
+    eq = {e.equipment_id: e for e in config.equipment}
+    assert eq["vent_fan"].effects_per_hour_at_full_output["air_exchange_per_hour"] == pytest.approx(60.0)
+    weather = WeatherPoint(timestamp="2023-01-01T12:00:00", outdoor_temperature_c=25.0, solar_w_m2=800.0)
+    heat, light = [], []
+    for closed in (0.0, 1.0):
+        env = HydroponicEnvironment(config)
+        env.reset(seed=0)
+        env._heat_balance = {key: 0.0 for key in HEAT_BALANCE_KEYS}
+        out = {k: closed if k == "shade_curtain" else 0.0 for k in eq}
+        env._advance_physics(weather, out, eq, 1.0, 0.0)
+        heat.append(env._heat_balance["air_source_j"])
+        light.append(advance_rootzone_crop(env.state, config, weather, out, eq, 1.0, 0.0)["ppfd_umol_m2_s"])
+    assert heat[1] / heat[0] == pytest.approx(0.4) and light[1] / light[0] == pytest.approx(0.4)
+
+
+def test_lamp_never_runs_under_a_closed_curtain(runs):
+    for result, _, device_set in runs:
+        for row in result.environment_trace:
+            action = row["action"]["feasible"]
+            assert not (action.get("grow_light", 0) > 0 and action["shade_curtain"] > 0)
 
 
 def test_float_valve_keeps_the_tank_filled_and_the_water_balance_closed():

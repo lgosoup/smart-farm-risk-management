@@ -886,9 +886,13 @@ def config_from_netzero_facility(
                 effects["flow_delta_per_hour"] = effect.prior * max(device.levels)
         if "air_exchange" in device.functions:
             # fan airflow ~15 m3/h per W (item 2 research A 0.5, E) when the house volume is known
+            airflow = raw_devices.get(device.id, {}).get("airflow_m3_h")
             effects["air_exchange_per_hour"] = (
-                device.power_w * 15.0 / volume_m3 if volume_m3 else 0.5
+                float(airflow if airflow is not None else device.power_w * 15.0) / volume_m3 if volume_m3 else 0.5
             )
+            if airflow is not None:
+                # a stated airflow cools through the air only; the legacy direct water exchange is dropped
+                effects.pop("water_exchange_per_hour", None)
         if device.resource_per_unit.get("nutrient_ml"):
             # dosing pump: the concentrate adds volume; its ion content is not measured,
             # so no ion dose is invented (EC stays fixed unless ions are configured)
