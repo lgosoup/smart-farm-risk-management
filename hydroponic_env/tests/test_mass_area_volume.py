@@ -1,6 +1,5 @@
 """04 열·습도·면적·잔량: 작은 고정 입력으로 단위와 보존식을 확인한다."""
-from __future__ import dataclasses
-import annotations
+from __future__ import annotations
 
 import math
 from dataclasses import replace
@@ -214,7 +213,7 @@ def test_contract_outcome_carries_the_protection_reason():
     facility = load_facility("evaluation_greenhouse")
     cfg = config_from_netzero_facility(facility, reservoir=ReservoirConfig(capacity_l=100.0, initial_volume_l=3.0))
     # a tank whose float valve does not fill it (28: the profile has one)
-    cfg = dataclasses.replace(cfg, reservoir=dataclasses.replace(cfg.reservoir, float_valve_volume_l=None))
+    cfg = replace(cfg, reservoir=replace(cfg.reservoir, float_valve_volume_l=None))
     netzero = NetZeroAdapter(facility, environment_config=cfg)
     env = HydroponicEnvironmentContractAdapter(netzero)
     weather = WeatherPoint(outdoor_temperature_c=20.0, timestamp=T0)
