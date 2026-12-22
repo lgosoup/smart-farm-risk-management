@@ -95,7 +95,7 @@ def _shared(result: EpisodeResult) -> str:
     config = {k: v for k, v in (ec.get("config") or {}).items() if k not in ("equipment", "facility_id")}
     policy = (ec.get("run_info") or {}).get("evaluation_policy")
     return json.dumps([result.crop, result.days, result.seed, config, policy] + [ec.get(k) for k in (
-        "grid", "events", "initial_state", "decision_interval_minutes", "physics_step_minutes", "run_options", "weather_source")],
+        "grid", "events", "initial_state", "air_schedule", "decision_interval_minutes", "physics_step_minutes", "run_options", "weather_source")],
         sort_keys=True, default=str)
 
 
@@ -153,7 +153,7 @@ def build(scenario_id: str, title: str, results: Sequence[tuple], criteria: Crit
         "initial": _state(config["initial_state"], config["config"]["air_pressure_kpa"]),
         "marks": [dict(x) for x in marks],
         "weather": {k: [_round(w[name]) for w in weather] for k, name in WEATHER.items()},
-        "targets": targets, "dli_target": list(criteria.bounds["dli"]),
+        "targets": targets, "air_schedule": config["air_schedule"], "dli_target": list(criteria.bounds["dli"]),
         "runs": runs, "synergy": synergy(runs),
     }
     validate(data)
@@ -191,6 +191,13 @@ def validate(data: Mapping[str, object]) -> None:
     for k, v in data["targets"].items():
         series(f"targets.{k}.lo", v["lo"], True)
         series(f"targets.{k}.hi", v["hi"], True)
+    schedule = data["air_schedule"]
+    if schedule is not None:
+        keys("air_schedule", schedule, ("phase", "lo", "hi"))
+        if len(schedule["phase"]) != n:
+            raise ValueError("air_schedule.phase: wrong length")
+        series("air_schedule.lo", schedule["lo"], True)
+        series("air_schedule.hi", schedule["hi"], True)
     seen = set()
     for run in data["runs"]:
         key = (run["controller"], run["device_set"])

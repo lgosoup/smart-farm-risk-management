@@ -28,6 +28,7 @@ from .criteria import (
 )
 from .energy_estimate import CandidateEnergy, EnergyEstimator
 from .model import LearnedDynamics
+from .temperature_schedule import AirBand
 
 # lexicographic safety rank of a candidate, in this order (see FuzzyOptimizer._safety_key)
 SAFETY_KEY = (
@@ -40,6 +41,13 @@ SAFETY_KEY = (
     "unaddressed_observed",
     "uncertain_actions",
 )
+
+# simple controller: wait between heating and cooling, and the distance outside the band that ends it
+CHANGEOVER_WAIT_H = 1.0
+FAR_OUTSIDE_C = 3.0
+# heat pump run time per interval: size of one step, and how far inside the band it steps down
+STEP_SHARE = 1.0 / 3.0
+STEP_DOWN_C = 1.0
 
 LEARNED_CRITERIA = tuple(name for name, role in PREDICTION_ROLES.items() if role == "learned")
 from .simulator import Climate
@@ -61,6 +69,8 @@ class Context:
     step_h: float = 1.0
     # ISO-8601 time of this decision with its UTC offset (local day, DLI); None if unknown
     timestamp: Optional[str] = None
+    # shared time-of-day air band (netzero.temperature_schedule); None on the legacy path
+    air_band: Optional[AirBand] = None
 
     def at(self, k: int = 0) -> float:
         """Time (hours since run start) of the state k control steps ahead."""
@@ -158,6 +168,69 @@ class ThresholdController(Controller):
         self.crop = crop
         self.pump_timer_fraction = pump_timer_fraction
         self.model = None
+        self.criteria = Criteria.from_crop(crop)
+        self._running: Dict[str, bool] = {}   # thermostat and humidistat contacts
+        self._climate_before: Dict[str, bool] = dict.fromkeys(("heat", "backup", "cool", "fan"), 0.0)
+        self._heated_h = self._cooled_h = -math.inf
+
+    def _contact(self, name: str, on: bool, off: bool) -> bool:
+        """A switch with a dead band: closes on `on`, opens on `off`, else stays."""
+        self._running[name] = on or (self._running.get(name, False) and not off)
+        return self._running[name]
+
+    def _climate_rules(self, obs: Mapping[str, float], outdoor: float, band: AirBand,
+                       now_h: float) -> Dict[str, float]:
+        """Share of the interval each device kind runs (0 to 1).
+
+        One simple rule per device kind, each on its own reading (common practice):
+        thermostat heating, ventilation before cooling, humidistat fan. The second stage
+        (backup heater, cooling while the outdoor air is cooler) starts only when the first
+        stage already ran in full and was not enough. Heating and cooling change over with a wait.
+        The heat pump also serves the water when it leaves its range, if the air allows it."""
+        readings = readings_from_observation(obs)
+        air, rh, water = readings["air"], readings["humidity"], readings["water_temperature"]
+        off = dict.fromkeys(("heat", "backup", "cool", "fan"), 0.0)
+        if air is None:
+            self._running.clear()
+            self._climate_before = off
+            return off
+        before = self._climate_before
+        lo = band.lo if band.lo is not None else -math.inf
+        hi = band.hi if band.hi is not None else math.inf
+        w_lo, w_hi = self.criteria.bounds["water_temperature"]
+        rh_hi = self.criteria.bounds.get("humidity", (None, None))[1]
+        fresh = outdoor < air - 1.0
+        heat = self._contact("heat", air < lo, air > lo + 2.0 * STEP_DOWN_C)
+        backup = self._contact("backup", air < lo - 2.0 and before["heat"] >= 1.0, air > lo)
+        vent = self._contact("vent", air > hi and fresh, air < hi - 1.0 or not fresh)
+        cool = self._contact("cool", air > hi + 1.0 and before["fan"] > 0 if fresh else air > hi, air < hi - 2.0 * STEP_DOWN_C)
+        humid = rh is not None and rh_hi is not None and self._contact("humid", rh > rh_hi, rh < rh_hi - 5.0)
+        heat = heat or (w_lo is not None and water < w_lo and air < hi and not cool)
+        cool = not heat and (cool or (w_hi is not None and water > w_hi and air > lo + 1.0))
+        # changeover wait, given up when the air is far outside the band
+        if heat and now_h - self._cooled_h < CHANGEOVER_WAIT_H and air > lo - FAR_OUTSIDE_C:
+            heat = backup = False
+        if now_h - self._heated_h < CHANGEOVER_WAIT_H and air < hi + FAR_OUTSIDE_C:
+            cool = vent = False
+        # step control of the heat pump: one step longer while the air is outside the band,
+        # one step shorter once it is well inside, all the time when it is far outside
+        def share(kind: str, on: bool, outside: float) -> float:
+            if not on:
+                return 0.0
+            if outside > FAR_OUTSIDE_C:
+                return 1.0
+            step = 1 if outside > 0 else -1 if outside < -STEP_DOWN_C else 0
+            return min(1.0, max(STEP_SHARE, before[kind] + step * STEP_SHARE))
+
+        out = {"heat": share("heat", heat, lo - air), "backup": float(heat and backup),
+               "cool": share("cool", cool, air - hi),
+               "fan": float(not heat and (vent or (humid and outdoor < air)))}
+        if heat:
+            self._heated_h = now_h
+        if cool:
+            self._cooled_h = now_h
+        self._climate_before = out
+        return out
 
     def decide(self, obs: Mapping[str, float], ctx: Context) -> Tuple[Control, Dict[str, object]]:
         invalid = self._invalid_inputs(obs, ("water_temperature", "flow_ratio", "EC", "turbidity"))
@@ -166,12 +239,21 @@ class ThresholdController(Controller):
         tg = self.crop.targets
         wt, fr, ec = obs["water_temperature"], obs["flow_ratio"], obs["EC"]
         outdoor = ctx.climate.outdoor_temp(_at(ctx, 0))
+        band = getattr(ctx, "air_band", None)
+        climate = self._climate_rules(obs, outdoor, band, _at(ctx, 0)) if band is not None else None
         u = self._safe_idle()
         for d in self.facility.devices:
             if d.id in self.unavailable:
                 continue
             top = max(d.levels)
             mid = d.levels[len(d.levels) // 2]
+            if climate is not None:
+                kind = ("fan" if d.type == "ventilation_fan" else "backup" if d.type == "fuel_heater" else
+                        "heat" if "air_temp_up" in d.functions else "cool" if "air_temp_down" in d.functions else None)
+                if kind is not None:
+                    if climate[kind] > 0:
+                        u[d.id] = min((v for v in d.levels if v > 0), key=lambda v: abs(v - climate[kind] * top))
+                    continue
             # air heaters/coolers serve the water roles indirectly (Device.serves)
             if d.serves("water_temp_down") and d.type != "ventilation_fan":
                 if wt > tg["water_temperature"] + 1.0:
@@ -196,6 +278,8 @@ class ThresholdController(Controller):
             if "ec_down" in d.functions and ec > self.crop.optimal_ranges.get("EC", (tg["EC"], tg["EC"]))[1] + 0.05:
                 u[d.id] = mid
         info: Dict[str, object] = {"mode": "threshold"}
+        if climate is not None:
+            info.update(air_phase=band.phase, climate_rules=climate)
         conflicts = self.facility.exclusive_conflicts(u)
         if conflicts:
             # same exclusive group (one outdoor unit) asked to heat and cool: run neither
@@ -257,7 +341,8 @@ class FuzzyOptimizer(Controller):
         self.model = LearnedDynamics(facility, learn=learn)
         self.prev: Control = facility.idle_control()
         # same bounds and danger lines as the after-the-fact safety evaluation
-        self.criteria = Criteria.from_crop(crop)
+        self.crop_criteria = Criteria.from_crop(crop)
+        self.criteria = self.crop_criteria
 
     # ------------------------------------------------------------------
     def needed_functions(self, obs: Mapping[str, float], daylight: Optional[bool] = None,
@@ -642,6 +727,9 @@ class FuzzyOptimizer(Controller):
     # ------------------------------------------------------------------
     def decide(self, obs: Mapping[str, float], ctx: Context) -> Tuple[Control, Dict[str, object]]:
         daylight = ctx.climate.sun(_at(ctx, 0)) > 0
+        # the shared time-of-day band lies inside the crop's range: steering to it is stricter, never looser
+        band = getattr(ctx, "air_band", None)
+        self.criteria = self.crop_criteria if band is None else self.crop_criteria.with_air_band(band.lo, band.hi)
         readings = readings_from_observation(obs)
         observed = self.criteria.evaluate(readings, daylight=daylight)
         observed_info = self._observed_safety(obs, ctx, observed, daylight)
@@ -670,24 +758,40 @@ class FuzzyOptimizer(Controller):
         self._last_obs, self._last_ctx = obs, ctx
         plan = self._precool_plan(obs, ctx) if self.precool else None
         x_idle = self.model.predict(obs, idle, clim.outdoor_temp(t), clim.sun(t))["water_temperature"] if plan else None
-        scored = []
+        # the safety rank needs only the predicted states; the costlier fuzzy score is
+        # computed below for the candidates that pass it (the choice is the same)
+        pool = []
         for c in candidates:
             # the settlement first: in an outage a device runs only at the output the
             # supply can serve, and that output is what the plant will see
             settled = self._estimate_energy(c, obs, ctx)
             run = c if settled is None else {k: settled.served_control.get(k, v) for k, v in c.items()}
-            x1 = self.model.predict(obs, run, clim.outdoor_temp(t), clim.sun(t))
+            # lookahead: assume this control is held for the next steps
+            # (constant-input rollout), so pre-cooling before a hot hour pays off
+            rollout = [self.model.predict(obs, run, clim.outdoor_temp(t), clim.sun(t))]
+            for k in range(1, self.horizon):
+                rollout.append(self.model.predict(rollout[-1], run, clim.outdoor_temp(_at(ctx, k)),
+                                                  clim.sun(_at(ctx, k))))
+            safety_key, safety_detail = self._safety_key(rollout, run, readings, observed, daylight,
+                                                         clim.outdoor_temp(t))
+            pool.append((c, run, rollout, safety_key, safety_detail, settled))
+        # 0) the shared safety criteria come first: a safe candidate wins however
+        #    much it costs; if none is safe, the least violating one is taken
+        stages = []
+        for i, stage in enumerate(SAFETY_KEY):
+            best = min(row[3][i] for row in pool)
+            kept = [row for row in pool if row[3][i] <= best + (1e-6 if stage.endswith("deviation") else 0)]
+            if len(kept) < len(pool):
+                stages.append({"stage": stage, "removed": len(pool) - len(kept), "kept": len(kept)})
+            pool = kept
+        scored = []
+        for c, run, rollout, safety_key, safety_detail, settled in pool:
+            x1 = rollout[0]
             ev1 = self.crop.evaluate(x1)
             risks = [ev1.risk_score]
             infeasible = bool(self.crop.danger_vars(ev1))
             violation = self._violation(ev1)
-            # lookahead: assume this control is held for the next steps
-            # (constant-input rollout), so pre-cooling before a hot hour pays off
-            x = x1
-            rollout = [x1]
-            for k in range(1, self.horizon):
-                x = self.model.predict(x, run, clim.outdoor_temp(_at(ctx, k)), clim.sun(_at(ctx, k)))
-                rollout.append(x)
+            for x in rollout[1:]:
                 evk = self.crop.evaluate(x)
                 risks.append(evk.risk_score)
                 violation += 0.5 * self._violation(evk)
@@ -716,23 +820,11 @@ class FuzzyOptimizer(Controller):
                 + (self.w.infeasible_penalty if infeasible else 0.0)
                 - (plan[0] * stored if plan else 0.0)
             )
-            safety_key, safety_detail = self._safety_key(rollout, run, readings, observed, daylight,
-                                                         clim.outdoor_temp(t))
             scored.append((round(violation, 3), J, c, x1, ev1, safety_key, safety_detail, settled))
-        # 0) the shared safety criteria come first: a safe candidate wins however
-        #    much it costs; if none is safe, the least violating one is taken
-        pool = scored
-        stages = []
-        for i, stage in enumerate(SAFETY_KEY):
-            best = min(row[5][i] for row in pool)
-            kept = [row for row in pool if row[5][i] <= best + (1e-6 if stage.endswith("deviation") else 0)]
-            if len(kept) < len(pool):
-                stages.append({"stage": stage, "removed": len(pool) - len(kept), "kept": len(kept)})
-            pool = kept
         # 1) keep the crop in its optimal range (lexicographic, with tolerance),
         # 2) then minimise energy/carbon, risk and wear among those candidates
-        v_min = min(row[0] for row in pool)
-        feasible = [row for row in pool if row[0] <= v_min + self.w.range_tolerance + 1e-9]
+        v_min = min(row[0] for row in scored)
+        feasible = [row for row in scored if row[0] <= v_min + self.w.range_tolerance + 1e-9]
         # equal objectives: the order the candidates were listed in must not decide
         _, J, u, x1, ev1, safety_key, safety_detail, settled = min(
             feasible, key=lambda row: (round(row[1], 9), _control_key(row[2])))

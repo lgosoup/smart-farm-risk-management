@@ -105,6 +105,11 @@ class Criteria:
                 bounds[name] = tuple(raw[key])  # type: ignore[assignment]
         return cls(bounds, dict(crop.profile.get("danger_limits") or {}))
 
+    def with_air_band(self, lo: Optional[float], hi: Optional[float]) -> "Criteria":
+        """The same criteria with the air bounds narrowed to a control band. For controllers
+        only: the safety evaluation keeps the crop's own bounds. Danger lines are unchanged."""
+        return Criteria({**self.bounds, "air_day": (lo, hi), "air_night": (lo, hi)}, self.limits)
+
     @staticmethod
     def air_name(daylight: bool) -> str:
         return "air_day" if daylight else "air_night"

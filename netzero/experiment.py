@@ -44,6 +44,8 @@ from hydroponic_env.equipment_data import (
 from hydroponic_env.metrics import paired_seed_differences, summarize_samples
 from .energy_estimate import EnergyEstimator
 from .run_info import run_info
+from .criteria import Criteria
+from .temperature_schedule import air_schedule
 from .safety import DEFAULT_POLICY, Safety, SafetyPolicy, add_safety_options
 from hydroponic_env.scenarios import ScenarioEvent, WeatherGridScenario, build_climate_scenario
 
@@ -722,6 +724,7 @@ def run_physical_episode(
             time_h=current_step / steps_per_hour,
             step_h=step_minutes / 60.0,
             timestamp=decision_context.timestamp,
+            air_band=schedule[current_step] if schedule else None,
         ),
     )
     controller_adapter.reset(ControllerRunInfo(
@@ -732,6 +735,8 @@ def run_physical_episode(
     ))
     safety = Safety(crop_model, safety_policy) if crop in ("lettuce", "basil") else None
     total_steps = len(scenario.weather)
+    # the same time-of-day air band for every controller, from the crop's ranges and the sun times
+    schedule = air_schedule(scenario.weather, Criteria.from_crop(crop_model), step_minutes)
     observation_frame = environment_adapter.reset(
         seed=seed,
         decision_id="physical:step-0",
@@ -991,6 +996,8 @@ def run_physical_episode(
             "decision_interval_minutes": step_minutes,
             "physics_step_minutes": physics_step_minutes,
             "initial_state": initial_state,
+            "air_schedule": ({"phase": [b.phase for b in schedule], "lo": [b.lo for b in schedule],
+                              "hi": [b.hi for b in schedule]} if schedule else None),
             "learning_summary": learning_summary,
             # what fixes the condition besides the config (step 19 comparison key)
             "run_options": {"hp_curve": hp_curve, "aeration_scale": aeration_scale, "sensor_bias": sensor_bias,

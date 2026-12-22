@@ -145,8 +145,9 @@ def test_renewable_shares_match_the_row_resources():
 
 
 # 13: 연료 — 대표 탄소는 전기 + 난방 연료, 절감도 그 값으로
+# 히트펌프만으로 모자라 보조 난방(경유)이 켜지는 추위
 def test_heating_fuel_enters_the_representative_carbon():
-    result = _run("A", facility="heated_rack", weather=_weather(-8.0, 60.0, 0.0), climate="fixed_cold")
+    result = _run("A", facility="heated_rack", weather=_weather(-25.0, 60.0, 0.0), climate="fixed_cold")
     _check_rows(result)
     m = result.metrics
     assert m["co2e_heating_fuel_kg"] > 0

@@ -26,10 +26,7 @@
         "water_temp_up"
       ],
       "unit": "min",
-      "levels": [
-        0,
-        60
-      ],
+      "levels": [0, 20, 40, 60],
       "power_w": 1200,
       "effects": {
         "water_temperature": {
@@ -49,10 +46,7 @@
         "water_temp_down"
       ],
       "unit": "min",
-      "levels": [
-        0,
-        60
-      ],
+      "levels": [0, 20, 40, 60],
       "power_w": 800,
       "effects": {
         "water_temperature": {
