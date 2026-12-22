@@ -112,9 +112,9 @@ def test_results_say_which_environment_controller_settings_policy_and_commit():
 
     back = netzero_app.results_from_dicts([legacy.to_dict(with_series=False)])
     table = netzero_app.run_info_table(back)
-    assert table.loc[0, "실행 환경"] == "legacy_virtual_farm"
-    assert table.loc[0, "운영 경로 여부"] == "아님(시뮬레이션)"
-    assert table.loc[0, "개선 상태"].startswith("미적용")
+    assert table.loc[0, "Environment"] == "legacy_virtual_farm"
+    assert table.loc[0, "Operational path"] == "no (simulation)"
+    assert table.loc[0, "Improvement state"].startswith("not applied")
 
 
 def test_batch_rows_mark_shared_runs_and_keep_environments_apart(monkeypatch):
@@ -191,5 +191,5 @@ def test_app_marks_results_without_a_record_as_unknown():
     old = EpisodeResult(facility="f", controller="D", controller_name="d", crop="basil", climate="c",
                         days=1, seed=0, metrics={})
     row = netzero_app.run_info_table([old]).iloc[0]
-    assert row["실행 환경"] == "기록 없음" and row["개선 상태"] == "기록 없음"
-    assert row["운영 경로 여부"] == "기록 없음" and row["기준 커밋"] == "확인 불가"
+    assert row["Environment"] == "not recorded" and row["Improvement state"] == "not recorded"
+    assert row["Operational path"] == "not recorded" and row["Base commit"] == "unknown"

@@ -43,11 +43,11 @@ def test_trap_left_and_right_shoulder_endpoints_are_full_membership():
 @pytest.mark.parametrize(
     "overrides, var, label",
     [
-        ({"flow_ratio": 0.0}, "flow_ratio", "정체(위험)"),
-        ({"pH": 0.0}, "pH", "강산성(위험)"),
-        ({"EC": 0.0}, "EC", "매우낮음"),
-        ({"turbidity": 0.0}, "turbidity", "맑음(안정)"),
-        ({"water_temperature": -5.0}, "water_temperature", "매우낮음"),
+        ({"flow_ratio": 0.0}, "flow_ratio", "Stagnant / Danger"),
+        ({"pH": 0.0}, "pH", "Strongly Acidic / Danger"),
+        ({"EC": 0.0}, "EC", "Very Low"),
+        ({"turbidity": 0.0}, "turbidity", "Clear / Stable"),
+        ({"water_temperature": -5.0}, "water_temperature", "Very Low"),
     ],
 )
 def test_range_endpoint_values_get_extreme_set(overrides, var, label):
@@ -58,13 +58,13 @@ def test_range_endpoint_values_get_extreme_set(overrides, var, label):
 def test_flow_zero_is_danger_not_fallback():
     # 펌프 완전 정지(FR=0.0)가 아무 규칙도 발화하지 않아 50점 '경계'로 나오던 버그
     _, (score, label, _, _, fired) = _infer(flow_ratio=0.0)
-    assert label == "위험"
+    assert label == "Danger"
     assert any(r["rule_id"] == "R3" for r in fired)
 
 
 def test_ph_zero_is_danger_not_fallback():
     _, (score, label, _, _, fired) = _infer(pH=0.0)
-    assert label == "위험"
+    assert label == "Danger"
     assert fired
 
 
@@ -81,13 +81,13 @@ def test_r12_still_promotes_on_two_distinct_warning_rules():
     # 수온 고온(R16 경고) + 유량 매우낮음(R17 경고) — 서로 다른 경고 규칙 2개
     _, (_, label, _, _, fired) = _infer(water_temperature=20.0, flow_ratio=0.45)
     assert "R12" in {r["rule_id"] for r in fired}
-    assert label == "위험"
+    assert label == "Danger"
 
 
 def test_r12_stub_premise_is_not_turbidity():
     cfg = load_default_config()
     m = fuzzify_inputs(dict(STABLE, turbidity=1.5), cfg, ec_mode="water")
-    assert m["turbidity"]["약간 탁함(경계)"] > 0.9
+    assert m["turbidity"]["Slightly Turbid / Watch"] > 0.9
     assert build_rules(cfg)["R12"].evaluate(m) == 0.0
 
 
@@ -129,9 +129,9 @@ def test_bad_membership_override_is_ignored(tmp_path):
     sp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     cfg = load_config(state_path=str(sp))
     m = fuzzify_inputs(dict(STABLE), cfg, ec_mode="water")  # ValueError가 나면 안 된다
-    assert m["pH"]["안정(최적)"] == 1.0
+    assert m["pH"]["Optimal"] == 1.0
     shapes = {s.label: s.points for s in cfg["variables"]["flow_ratio"].shapes}
-    assert shapes["안정"] == (0.9, 1.0, 1.05, 1.1)
+    assert shapes["Stable"] == (0.9, 1.0, 1.05, 1.1)
 
 
 # ---------- ec_mode: 패킷 ↔ 최적화 일치 ----------
@@ -218,12 +218,12 @@ def test_membership_delta_cap_is_cumulative():
         action_id="M_WT_OPT_P1_UP",
         action_type="membership_points",
         var_key="water_temperature",
-        shape_label="안정(최적)",
+        shape_label="Optimal",
         point_index=1,
         delta=0.2,
     )
     results = [apply_action_to_state(cfg=cfg, state=state, action=act, base_cfg=base) for _ in range(10)]
-    pts = state["overrides"]["memberships"]["water_temperature"]["안정(최적)"]
+    pts = state["overrides"]["memberships"]["water_temperature"]["Optimal"]
     cap = cfg["improvement"]["membership_delta_cap"]["water_temperature"]
     assert pts[1] <= 12.0 + cap + 1e-9
     assert results[-1]["ok"] is False
@@ -272,7 +272,7 @@ def test_strong_warning_rule_not_diluted_by_boundary_rules():
     cfg = load_default_config()
     inputs = {"water_temperature": 16.0, "pH": 6.5, "flow_ratio": 0.85, "EC": 0.12, "turbidity": 0.5}
     _, label, *_ = infer(fuzzify_inputs(inputs, cfg, ec_mode="water"), cfg)
-    assert label in {"경고", "위험"}
+    assert label in {"Warning", "Danger"}
 
 
 def _improvement_files(tmp_path, applied, rows):
@@ -294,7 +294,7 @@ def test_no_packet_after_the_change_gives_no_reward_and_no_new_change(tmp_path):
 
     applied = datetime.now().astimezone() - timedelta(minutes=1)
     rows = [{"inputs": {"timestamp": (applied - timedelta(minutes=i + 1)).isoformat(timespec="seconds")},
-             "action_key": "위험", "risk": {"risk_score": 80.0}} for i in range(20)]
+             "action_key": "Danger", "risk": {"risk_score": 80.0}} for i in range(20)]
     hp, sp = _improvement_files(tmp_path, applied, rows)
     out = run_improvement_cycle(state_path=str(sp), history_packets_path=str(hp), use_llm_gate=False,
                                 vision_capture_dir=str(tmp_path / "no_vision"))
@@ -318,7 +318,7 @@ def test_vision_image_older_than_the_change_is_not_used(tmp_path):
     old = (datetime.now() - timedelta(hours=2)).timestamp()
     os.utime(image, (old, old))
     applied = datetime.now().astimezone() - timedelta(minutes=30)
-    packets = [{"action_key": "안정", "risk": {"risk_score": 20.0}}] * 10
+    packets = [{"action_key": "Stable", "risk": {"risk_score": 20.0}}] * 10
     reward, details = compute_reward(recent_packets=packets, vision_capture_dir=str(captures),
                                      not_before=applied.isoformat(timespec="seconds"))
     assert details["source"] == "heuristic"
@@ -336,8 +336,8 @@ def test_packet_in_the_same_second_as_the_change_is_not_used_until_a_later_one_a
         return {"inputs": {"timestamp": ts.isoformat(timespec="seconds")}, "action_key": key,
                 "risk": {"risk_score": risk}}
 
-    before = [pkt(applied - timedelta(seconds=i + 1), "위험", 80.0) for i in range(10)]
-    same_second = [pkt(applied, "위험", 80.0)]
+    before = [pkt(applied - timedelta(seconds=i + 1), "Danger", 80.0) for i in range(10)]
+    same_second = [pkt(applied, "Danger", 80.0)]
     hp, sp = _improvement_files(tmp_path, applied, before + same_second)
     kw = dict(state_path=str(sp), history_packets_path=str(hp), use_llm_gate=False,
               vision_capture_dir=str(tmp_path / "no_vision"))
@@ -345,8 +345,8 @@ def test_packet_in_the_same_second_as_the_change_is_not_used_until_a_later_one_a
     assert out["reward_updated"] is False and out["decision"] == "HOLD"
     assert json.loads(sp.read_text(encoding="utf-8"))["pending"]["action_id"] == "W_R6_UP"
 
-    later = [pkt(applied + timedelta(seconds=1 + i), "안정", 20.0) for i in range(9)] + \
-            [pkt(applied + timedelta(seconds=10), "위험", 20.0)]
+    later = [pkt(applied + timedelta(seconds=1 + i), "Stable", 20.0) for i in range(9)] + \
+            [pkt(applied + timedelta(seconds=10), "Danger", 20.0)]
     with hp.open("a", encoding="utf-8") as f:
         f.write("\n".join(json.dumps(r, ensure_ascii=False) for r in later) + "\n")
     out = run_improvement_cycle(**kw)

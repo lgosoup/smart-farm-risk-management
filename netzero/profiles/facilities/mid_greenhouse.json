@@ -1,13 +1,13 @@
 {
   "facility_id": "mid_greenhouse",
-  "name": "중형 수경 온실",
-  "description": "칠러 2대(신형·구형), 속도 조절형 환풍기, 대형 저수조. 두 칠러의 사양은 같지만 실제 효율은 다르다.",
+  "name": "Medium hydroponic greenhouse",
+  "description": "Includes two chillers (new and older), a variable-speed ventilation fan, and a large reservoir. The chillers share specifications but have different actual efficiencies.",
   "step_minutes": 60,
   "prior_thermal_coupling": 0.10,
   "devices": [
     {
       "id": "chiller_a",
-      "name": "칠러 A (신형)",
+      "name": "Chiller A (newer)",
       "type": "chiller",
       "functions": ["water_temp_down"],
       "unit": "min",
@@ -18,7 +18,7 @@
     },
     {
       "id": "chiller_b",
-      "name": "칠러 B (구형)",
+      "name": "Chiller B (older)",
       "type": "chiller",
       "functions": ["water_temp_down"],
       "unit": "min",
@@ -29,7 +29,7 @@
     },
     {
       "id": "vent_fan",
-      "name": "환풍기 (속도 조절)",
+      "name": "Variable-speed ventilation fan",
       "type": "ventilation_fan",
       "functions": ["air_exchange", "water_temp_down"],
       "unit": "min",
@@ -40,7 +40,7 @@
     },
     {
       "id": "main_pump",
-      "name": "순환펌프",
+      "name": "Circulation pump",
       "type": "circulation_pump",
       "functions": ["flow_up", "turbidity_down"],
       "unit": "min",
@@ -54,7 +54,7 @@
     },
     {
       "id": "oxygen_pump",
-      "name": "산소펌프",
+      "name": "Oxygen pump",
       "type": "aerator",
       "functions": ["oxygen_supply"],
       "unit": "min",
@@ -65,7 +65,7 @@
     },
     {
       "id": "nutrient_doser",
-      "name": "양액 공급 펌프",
+      "name": "Nutrient solution pump",
       "type": "dosing_pump",
       "functions": ["ec_up"],
       "unit": "ml",
@@ -77,7 +77,7 @@
     },
     {
       "id": "fresh_water_valve",
-      "name": "급수 밸브 (희석)",
+      "name": "Water valve (dilution)",
       "type": "fresh_water_valve",
       "functions": ["ec_down"],
       "unit": "L",

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from control.constants import CONTROL_KEYS
+from labels import normalize_risk_label
 
 
 def clamp(value: float, lo: float, hi: float) -> float:
@@ -50,7 +51,7 @@ def trim_jsonl_keep_last(path: str | Path, max_records: int) -> None:
 
 def risk_label(packet: Dict[str, object]) -> Optional[str]:
     risk = packet.get("risk")
-    return str(risk["risk_label"]) if isinstance(risk, dict) and isinstance(risk.get("risk_label"), str) else None
+    return normalize_risk_label(risk["risk_label"]) if isinstance(risk, dict) and isinstance(risk.get("risk_label"), str) else None
 
 
 def risk_value(packet: Dict[str, object], key: str) -> float:

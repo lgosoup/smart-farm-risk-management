@@ -73,7 +73,7 @@ def test_profile_labels_match_config_and_sets_are_well_formed(crop):
         shapes = _fuzzy_shapes(var_key)
         by_label = {s.label: s for s in shapes}
         for label, pts in labels.items():
-            # exact label match (incl. en-dash in '약산성(경고–주의)'), else override is silently ignored
+            # Exact canonical label match is required; otherwise the override is ignored.
             assert label in by_label, f"{crop}:{var_key}: unknown label {label!r}"
             assert len(pts) == len(by_label[label].points), (crop, var_key, label)
             assert all(a <= b for a, b in zip(pts, pts[1:])), f"non-monotonic {crop}:{var_key}:{label} {pts}"
@@ -155,7 +155,6 @@ def test_repository_activate_uses_injected_path_not_hardcoded_drive(tmp_path):
     from smartfarm.crop_profile import crop_profile_repository as repo_mod
     from smartfarm.fuzzy_config.fuzzy_config_manager import FuzzyConfigManager
 
-    assert "E:" not in str(repo_mod._FUZZY_CONFIG_PATH)
     assert repo_mod._FUZZY_CONFIG_PATH == REPO_ROOT / "data" / "crop_config.json"
 
     pdir = tmp_path / "profiles"

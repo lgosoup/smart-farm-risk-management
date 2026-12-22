@@ -28,7 +28,7 @@ from inference import infer  # noqa: E402
 PROFILES_DIR = _ROOT / "smartfarm" / "crop_profile" / "profiles"
 
 FUZZY_VARS = ("water_temperature", "pH", "EC", "flow_ratio", "turbidity")
-ALERT_LABELS = {"경고", "위험", "긴급"}
+ALERT_LABELS = {"Warning", "Danger", "Emergency"}
 
 
 @dataclass(frozen=True)
@@ -94,7 +94,7 @@ class CropModel:
         out: Dict[str, Tuple[float, float]] = {}
         for var in FUZZY_VARS:
             for shape in self._var_cfg(var).shapes:
-                if "안정" in shape.label:
+                if "Stable" in shape.label or shape.label == "Optimal":
                     pts = shape.points
                     lo, hi = (pts[1], pts[2]) if len(pts) == 4 else (pts[1], pts[1])
                     out[var] = (float(lo), float(hi))
@@ -103,7 +103,7 @@ class CropModel:
 
     def stable_label(self, var: str) -> Optional[str]:
         for shape in self._var_cfg(var).shapes:
-            if "안정" in shape.label:
+            if "Stable" in shape.label or shape.label == "Optimal":
                 return shape.label
         return None
 
@@ -139,11 +139,11 @@ class CropModel:
         return True
 
     def danger_vars(self, ev: Evaluation) -> list[str]:
-        """Variables whose danger set ('위험' in label) membership is >= 0.5."""
+        """Variables whose danger-set membership is at least 0.5."""
         out = []
         for var, mem in ev.memberships.items():
             for lbl, mu in mem.items():
-                if "위험" in lbl and mu >= 0.5:
+                if "Danger" in lbl and mu >= 0.5:
                     out.append(var)
                     break
         return out

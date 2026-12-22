@@ -44,7 +44,7 @@ FAKE_IMPROVEMENT = {
 
 
 def _stable(cfg, var="water_temperature"):
-    return next(s.points for s in cfg["variables"][var].shapes if "안정" in s.label)
+    return next(s.points for s in cfg["variables"][var].shapes if s.label in ("Optimal", "Stable", "Clear / Stable"))
 
 
 @pytest.fixture
@@ -169,11 +169,18 @@ def test_invalid_keys_are_ignored_and_recorded():
         assert needle in ignored, (needle, ignored)
 
 
+def test_saved_korean_label_is_applied_and_not_recorded_as_ignored():
+    pts = [5.8, 6.1, 6.4, 6.6]
+    cfg = fz.resolve_config({"crop": "crop_x", "overrides": {"memberships": {"pH": {"안정(최적)": pts}}}})
+    assert _stable(cfg, "pH") == tuple(pts)
+    assert cfg["_provenance"]["layers"][1]["ignored"] == []
+
+
 @pytest.mark.parametrize("bad", [False, True, float("nan"), float("inf"), float("-inf")])
 def test_bool_and_nonfinite_are_rejected_and_record_matches_applied(bad):
     """기록한 '무시'와 실제 적용 결과가 같아야 한다(예: R6=false가 0.0으로 적용되면 안 됨)."""
     default = fz.default_config()
-    trap = list(next(s.points for s in default["variables"]["pH"].shapes if s.label == "안정(최적)"))
+    trap = list(next(s.points for s in default["variables"]["pH"].shapes if s.label == "Optimal"))
     # 순서 검사는 통과하는 자리에 둔다(이전 코드에서는 False→0.0, -inf 등이 그대로 적용됐다)
     pts = trap[:3] + [bad] if bad == float("inf") else [bad] + trap[1:]
     layer = {"crop": "crop_x",

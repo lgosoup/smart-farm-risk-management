@@ -1,6 +1,6 @@
-WARNING = "\uacbd\uace0"
-DANGER = "\uc704\ud5d8"
-EMERGENCY = "\uae34\uae09"
+WARNING = "Warning"
+DANGER = "Danger"
+EMERGENCY = "Emergency"
 MONITOR_ONLY = "monitor_only"
 OPTIMIZE = "optimize"
 

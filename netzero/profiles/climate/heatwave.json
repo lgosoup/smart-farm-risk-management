@@ -1,6 +1,6 @@
 {
   "climate_id": "heatwave",
-  "name": "여름 + 폭염 (3~5일차)",
+  "name": "Summer heatwave (days 3-5)",
   "outdoor_mean_c": 27.0,
   "outdoor_amplitude_c": 4.5,
   "peak_hour": 15,

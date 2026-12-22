@@ -6,6 +6,7 @@ from typing import Dict, Optional
 
 from control.constants import CONTROL_KEYS
 from control.utils import read_jsonl
+from labels import normalize_risk_label
 
 
 def load_previous_control(history_path: str | Path) -> Optional[Dict[str, float]]:
@@ -64,7 +65,7 @@ def load_assessment_context(config: Dict[str, object]) -> Dict[str, object]:
     for row in read_jsonl(history_packets_path)[-10:]:
         risk = row.get("risk")
         if isinstance(risk, dict) and isinstance(risk.get("risk_label"), str):
-            recent_risk_labels.append(str(risk["risk_label"]))
+            recent_risk_labels.append(normalize_risk_label(risk["risk_label"]))
 
     context = {
         "history_inputs": history_inputs,

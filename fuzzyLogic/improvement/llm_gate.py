@@ -7,6 +7,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
+try:
+    from ..labels import is_alarm_label
+except ImportError:  # improvement modules may be imported from fuzzyLogic directly
+    from labels import is_alarm_label
+
 # 프로젝트 루트(llm/ 패키지가 있는 폴더). fuzzyLogic/ 에서 실행해도 llm을 찾을 수 있게 한다.
 _ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -77,7 +82,7 @@ def heuristic_gate(
         ak = p.get("action_key")
         if isinstance(ak, str):
             recent_labels.append(ak)
-    danger_like = sum(1 for x in recent_labels if x in {"경고", "위험", "긴급"})
+    danger_like = sum(1 for x in recent_labels if is_alarm_label(x))
     if danger_like >= 7:
         bias_tags.append("STABILITY_NEED")
         notes.append("최근 경고/위험 비중이 높음")

@@ -8,13 +8,13 @@ Policy note:
   which can be used as explainable contributors in inference and reporting.
 
 Sensor variables:
-  water_temperature : 수온 (°C) — 양액/수조 수온
-  pH               : 산도 (0–14)
-  EC               : 전기전도도 (mS/cm or dS/m)
-  flow_ratio       : 유량비 (무차원, 1.0 = 기준)
-  turbidity        : 탁도 (NTU)
-  air_temperature  : 공기 온도 °C (SHTC3, 모니터링 전용)
-  humidity         : 공기 상대습도 % (SHTC3, 모니터링 전용)
+  water_temperature : nutrient solution / reservoir temperature (°C)
+  pH                : acidity / alkalinity (0-14)
+  EC                : electrical conductivity (mS/cm or dS/m)
+  flow_ratio        : relative flow (unitless, 1.0 = baseline)
+  turbidity         : turbidity (NTU)
+  air_temperature   : air temperature (°C; SHTC3, monitoring only)
+  humidity          : relative humidity (%; SHTC3, monitoring only)
 """
 from __future__ import annotations
 
@@ -25,6 +25,11 @@ import json
 import copy
 import math
 from pathlib import Path
+
+try:
+    from .labels import normalize_label
+except ImportError:  # modules are also run with fuzzyLogic as the working directory
+    from labels import normalize_label
 
 
 _DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -58,84 +63,84 @@ def default_config() -> Dict[str, object]:
     """
     # Water temperature anchors (°C): optimum 12–13, acceptable 10–15
     water_temperature_shapes = [
-        MembershipShape("매우낮음", "trap", (-5.0, -1.0, 6.0, 8.0)),
-        MembershipShape("낮음", "tri", (7.0, 9.0, 11.0)),
-        MembershipShape("안정(최적)", "trap", (10.0, 12.0, 13.0, 15.0)),
-        MembershipShape("경계(상승)", "tri", (14.0, 16.0, 18.0)),
-        MembershipShape("경고(고온)", "tri", (17.0, 20.0, 24.0)),
-        MembershipShape("위험(급고온)", "trap", (22.0, 26.0, 35.0, 40.0)),
+        MembershipShape("Very Low", "trap", (-5.0, -1.0, 6.0, 8.0)),
+        MembershipShape("Low", "tri", (7.0, 9.0, 11.0)),
+        MembershipShape("Optimal", "trap", (10.0, 12.0, 13.0, 15.0)),
+        MembershipShape("Rising / Watch", "tri", (14.0, 16.0, 18.0)),
+        MembershipShape("High Temperature / Warning", "tri", (17.0, 20.0, 24.0)),
+        MembershipShape("Extreme Temperature / Danger", "trap", (22.0, 26.0, 35.0, 40.0)),
     ]
 
     # pH anchors: optimum 6.0–7.0
     ph_shapes = [
-        MembershipShape("강산성(위험)", "trap", (0.0, 0.0, 4.5, 5.5)),
-        MembershipShape("약산성(경고–주의)", "tri", (5.2, 5.8, 6.2)),
-        MembershipShape("안정(최적)", "trap", (6.0, 6.3, 6.7, 7.0)),
-        MembershipShape("약알칼리(경고–주의)", "tri", (6.8, 7.4, 7.8)),
-        MembershipShape("강알칼리(위험)", "trap", (7.6, 8.2, 14.0, 14.5)),
+        MembershipShape("Strongly Acidic / Danger", "trap", (0.0, 0.0, 4.5, 5.5)),
+        MembershipShape("Slightly Acidic / Caution", "tri", (5.2, 5.8, 6.2)),
+        MembershipShape("Optimal", "trap", (6.0, 6.3, 6.7, 7.0)),
+        MembershipShape("Slightly Alkaline / Caution", "tri", (6.8, 7.4, 7.8)),
+        MembershipShape("Strongly Alkaline / Danger", "trap", (7.6, 8.2, 14.0, 14.5)),
     ]
 
     # Flow ratio FR (unitless, relative)
     flow_ratio_shapes = [
-        MembershipShape("정체(위험)", "trap", (0.0, 0.0, 0.35, 0.45)),
-        MembershipShape("매우낮음(경고)", "tri", (0.3, 0.45, 0.6)),
-        MembershipShape("낮음(주의)", "tri", (0.5, 0.65, 0.8)),
-        MembershipShape("경계", "tri", (0.75, 0.85, 0.95)),
-        MembershipShape("안정", "trap", (0.9, 1.0, 1.05, 1.1)),
-        MembershipShape("과다(주의)", "trap", (1.05, 1.2, 1.6, 2.0)),
+        MembershipShape("Stagnant / Danger", "trap", (0.0, 0.0, 0.35, 0.45)),
+        MembershipShape("Very Low / Warning", "tri", (0.3, 0.45, 0.6)),
+        MembershipShape("Low / Caution", "tri", (0.5, 0.65, 0.8)),
+        MembershipShape("Watch", "tri", (0.75, 0.85, 0.95)),
+        MembershipShape("Stable", "trap", (0.9, 1.0, 1.05, 1.1)),
+        MembershipShape("Excessive / Caution", "trap", (1.05, 1.2, 1.6, 2.0)),
     ]
 
     # EC is mode dependent
     ec_shapes_water = [
-        MembershipShape("매우낮음", "trap", (0.0, 0.0, 0.015, 0.03)),
-        MembershipShape("낮음", "tri", (0.02, 0.05, 0.1)),
-        MembershipShape("안정", "trap", (0.03, 0.08, 0.2, 0.25)),
-        MembershipShape("높음(경고)", "tri", (0.18, 0.3, 0.45)),
-        MembershipShape("매우높음(위험)", "trap", (0.4, 0.6, 1.0, 1.5)),
+        MembershipShape("Very Low", "trap", (0.0, 0.0, 0.015, 0.03)),
+        MembershipShape("Low", "tri", (0.02, 0.05, 0.1)),
+        MembershipShape("Stable", "trap", (0.03, 0.08, 0.2, 0.25)),
+        MembershipShape("High / Warning", "tri", (0.18, 0.3, 0.45)),
+        MembershipShape("Very High / Danger", "trap", (0.4, 0.6, 1.0, 1.5)),
     ]
     ec_shapes_hydro = [
-        MembershipShape("매우낮음", "trap", (0.0, 0.0, 0.25, 0.45)),
-        MembershipShape("낮음", "tri", (0.4, 0.65, 0.9)),
-        MembershipShape("안정", "trap", (0.5, 1.0, 2.0, 2.5)),
-        MembershipShape("높음(경고)", "tri", (1.8, 2.6, 3.4)),
-        MembershipShape("매우높음(위험)", "trap", (3.0, 4.0, 5.5, 6.5)),
+        MembershipShape("Very Low", "trap", (0.0, 0.0, 0.25, 0.45)),
+        MembershipShape("Low", "tri", (0.4, 0.65, 0.9)),
+        MembershipShape("Stable", "trap", (0.5, 1.0, 2.0, 2.5)),
+        MembershipShape("High / Warning", "tri", (1.8, 2.6, 3.4)),
+        MembershipShape("Very High / Danger", "trap", (3.0, 4.0, 5.5, 6.5)),
     ]
 
     # Turbidity (NTU) – tunable
     turbidity_shapes = [
-        MembershipShape("맑음(안정)", "trap", (0.0, 0.0, 0.5, 1.0)),
-        MembershipShape("약간 탁함(경계)", "tri", (0.8, 1.5, 3.0)),
-        MembershipShape("탁함(주의)", "tri", (2.5, 5.0, 8.0)),
-        MembershipShape("매우 탁함(경고)", "tri", (7.0, 10.0, 14.0)),
-        MembershipShape("극도로 탁함(위험)", "trap", (12.0, 15.0, 25.0, 35.0)),
+        MembershipShape("Clear / Stable", "trap", (0.0, 0.0, 0.5, 1.0)),
+        MembershipShape("Slightly Turbid / Watch", "tri", (0.8, 1.5, 3.0)),
+        MembershipShape("Turbid / Caution", "tri", (2.5, 5.0, 8.0)),
+        MembershipShape("Very Turbid / Warning", "tri", (7.0, 10.0, 14.0)),
+        MembershipShape("Extremely Turbid / Danger", "trap", (12.0, 15.0, 25.0, 35.0)),
     ]
 
-    # Air temperature (°C) — SHTC3 기반, 모니터링 전용 (퍼지 규칙 미적용)
+    # Air temperature (°C) - SHTC3-based, monitoring only (no fuzzy rules)
     air_temperature_shapes = [
-        MembershipShape("매우낮음", "trap", (-5.0, 0.0, 10.0, 15.0)),
-        MembershipShape("낮음", "tri", (12.0, 15.0, 20.0)),
-        MembershipShape("안정(적정)", "trap", (18.0, 22.0, 28.0, 32.0)),
-        MembershipShape("높음(주의)", "tri", (30.0, 35.0, 40.0)),
-        MembershipShape("매우높음(위험)", "trap", (38.0, 42.0, 60.0, 65.0)),
+        MembershipShape("Very Low", "trap", (-5.0, 0.0, 10.0, 15.0)),
+        MembershipShape("Low", "tri", (12.0, 15.0, 20.0)),
+        MembershipShape("Optimal", "trap", (18.0, 22.0, 28.0, 32.0)),
+        MembershipShape("High / Caution", "tri", (30.0, 35.0, 40.0)),
+        MembershipShape("Very High / Danger", "trap", (38.0, 42.0, 60.0, 65.0)),
     ]
 
-    # Humidity (%) — SHTC3 기반, 모니터링 전용 (퍼지 규칙 미적용)
+    # Humidity (%) - SHTC3-based, monitoring only (no fuzzy rules)
     humidity_shapes = [
-        MembershipShape("매우낮음", "trap", (0.0, 0.0, 20.0, 35.0)),
-        MembershipShape("낮음", "tri", (25.0, 40.0, 55.0)),
-        MembershipShape("적정", "trap", (50.0, 60.0, 75.0, 80.0)),
-        MembershipShape("높음(주의)", "tri", (75.0, 85.0, 90.0)),
-        MembershipShape("매우높음(위험)", "trap", (88.0, 95.0, 100.0, 100.0)),
+        MembershipShape("Very Low", "trap", (0.0, 0.0, 20.0, 35.0)),
+        MembershipShape("Low", "tri", (25.0, 40.0, 55.0)),
+        MembershipShape("In Range", "trap", (50.0, 60.0, 75.0, 80.0)),
+        MembershipShape("High / Caution", "tri", (75.0, 85.0, 90.0)),
+        MembershipShape("Very High / Danger", "trap", (88.0, 95.0, 100.0, 100.0)),
     ]
 
     # Output risk fuzzy sets over 0–100
     risk_outputs = [
-        OutputSetConfig("매우안정", "trap", (0.0, 0.0, 10.0, 20.0)),
-        OutputSetConfig("안정", "tri", (10.0, 25.0, 35.0)),
-        OutputSetConfig("경계", "tri", (25.0, 40.0, 50.0)),
-        OutputSetConfig("주의", "tri", (40.0, 55.0, 65.0)),
-        OutputSetConfig("경고", "tri", (55.0, 70.0, 80.0)),
-        OutputSetConfig("위험", "trap", (70.0, 85.0, 100.0, 100.0)),
+        OutputSetConfig("Very Stable", "trap", (0.0, 0.0, 10.0, 20.0)),
+        OutputSetConfig("Stable", "tri", (10.0, 25.0, 35.0)),
+        OutputSetConfig("Watch", "tri", (25.0, 40.0, 50.0)),
+        OutputSetConfig("Caution", "tri", (40.0, 55.0, 65.0)),
+        OutputSetConfig("Warning", "tri", (55.0, 70.0, 80.0)),
+        OutputSetConfig("Danger", "trap", (70.0, 85.0, 100.0, 100.0)),
     ]
 
     cfg: Dict[str, object] = {
@@ -148,7 +153,7 @@ def default_config() -> Dict[str, object]:
                 "hydro": VariableConfig("EC_hydro", ec_shapes_hydro),
             },
             "turbidity": VariableConfig("turbidity", turbidity_shapes),
-            # air_temperature, humidity: 모니터링 전용 (규칙 미적용)
+            # air_temperature and humidity are monitoring-only (no rules)
             "air_temperature": VariableConfig("air_temperature", air_temperature_shapes),
             "humidity": VariableConfig("humidity", humidity_shapes),
         },
@@ -234,18 +239,18 @@ def default_config() -> Dict[str, object]:
                 "recovery_fail_max": 0.24,
             },
             "labels": {
-                "trend": "경고",
-                "persistence": "경고",
-                "volatility": "주의",
-                "spike": "경고",
-                "recovery_fail": "경고",
+                "trend": "Warning",
+                "persistence": "Warning",
+                "volatility": "Caution",
+                "spike": "Warning",
+                "recovery_fail": "Warning",
             },
         },
 
         # Alert escalation policy (post inference; for action_key only)
         "alert_policy": {
             "enabled": True,
-            "danger_escalation": {"label": "위험", "count": 3, "escalated_action_key": "긴급"},
+            "danger_escalation": {"label": "Danger", "count": 3, "escalated_action_key": "Emergency"},
         },
 
         # Logging policy (JSONL retention)
@@ -255,12 +260,12 @@ def default_config() -> Dict[str, object]:
         },
 
         "rule_policies": {
-            "R4": {"base_label": "경고", "promote_label": "위험", "promote_threshold": 0.75},
-            "R9": {"base_label": "경고", "promote_label": "위험", "promote_threshold": 0.8},
+            "R4": {"base_label": "Warning", "promote_label": "Danger", "promote_threshold": 0.75},
+            "R9": {"base_label": "Warning", "promote_label": "Danger", "promote_threshold": 0.8},
             "R12": {
                 "warning_rules": [
-                    # R11은 R10과 전제·결론이 완전히 같아(수온 경계 & 유량 경계 → 경고) 함께 세면
-                    # 한 가지 상황이 '경고 2건'으로 이중 계산되어 R12(위험 승급)가 발동한다. 그래서 제외.
+                    # R11 duplicates R10's premise and conclusion. Counting both would
+                    # treat one condition as two warnings and trigger R12 incorrectly.
                     "R2","R4","R5","R6","R7","R8","R10","R16","R17","R18","R19","R21"
                 ],
                 "firing_threshold": 0.6,
@@ -271,7 +276,7 @@ def default_config() -> Dict[str, object]:
         "rule_execution": {
             "top_n": 5,
             "tolerance": 1e-6,
-            "fallback_label": "경계",
+            "fallback_label": "Watch",
             "fallback_score": 50.0,
         },
 
@@ -312,7 +317,7 @@ def _apply_membership_overrides(cfg: Dict[str, object], overrides: Dict[str, obj
     Expected override format:
     {
       "memberships": {
-        "water_temperature": {"안정(최적)": [10.0, 12.1, 13.0, 15.0], ...},
+        "water_temperature": {"Optimal": [10.0, 12.1, 13.0, 15.0], ...},
         "flow_ratio": {...},
         "EC_water": {...},
         "EC_hydro": {...},
@@ -328,7 +333,12 @@ def _apply_membership_overrides(cfg: Dict[str, object], overrides: Dict[str, obj
         return
 
     def _rebuilt_var(var_key: str, var_cfg_obj) -> object:
-        ov = mem.get(var_key)
+        raw_ov = mem.get(var_key)
+        ov = (
+            {normalize_label(label): points for label, points in raw_ov.items()}
+            if isinstance(raw_ov, dict)
+            else raw_ov
+        )
         if not isinstance(ov, dict):
             return var_cfg_obj
 
@@ -440,9 +450,10 @@ def _ignored_override_keys(cfg: Dict[str, object], overrides: object) -> List[st
             continue
         shapes = {s.label: s for s in var.shapes}
         for lbl, pts in labels.items():
-            if lbl not in shapes:
+            known = normalize_label(lbl)  # 적용할 때와 같은 별칭 변환(저장된 한글 라벨)
+            if known not in shapes:
                 out.append(f"memberships.{var_key}.{lbl}: 알 수 없는 소속함수")
-            elif not _points_ok(pts, len(shapes[lbl].points)):
+            elif not _points_ok(pts, len(shapes[known].points)):
                 out.append(f"memberships.{var_key}.{lbl}: 점 개수·순서·형식 오류")
     rw = overrides.get("rule_weights")
     if rw is not None and not isinstance(rw, dict):

@@ -19,7 +19,7 @@ class Action:
 
     # membership_points
     var_key: Optional[str] = None  # e.g., "T", "DO", "EC_water"
-    shape_label: Optional[str] = None  # e.g., "안정(최적)"
+    shape_label: Optional[str] = None  # e.g., "Optimal"
     point_index: Optional[int] = None  # 0..2 (tri) or 0..3 (trap)
     delta: Optional[float] = None
 

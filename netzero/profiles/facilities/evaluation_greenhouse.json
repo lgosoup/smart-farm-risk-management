@@ -17,7 +17,7 @@
   "devices": [
     {
       "id": "heat_pump_heat",
-      "name": "히트펌프 난방 (3.5 kW급, 공기 대 공기)",
+      "name": "Heat-pump heating (3.5 kW class, air-to-air)",
       "type": "heat_pump",
       "functions": [
         "water_temp_up"
@@ -40,7 +40,7 @@
     },
     {
       "id": "heat_pump_cool",
-      "name": "히트펌프 냉방 (같은 실외기, 냉방 모드)",
+      "name": "Heat-pump cooling (same outdoor unit, cooling mode)",
       "type": "heat_pump",
       "functions": [
         "water_temp_down"
@@ -63,7 +63,7 @@
     },
     {
       "id": "fuel_heater",
-      "name": "경유 온풍기 (백업 난방, 3 kW 열출력)",
+      "name": "Diesel air heater (backup heating, 3 kW thermal output)",
       "type": "fuel_heater",
       "functions": [
         "water_temp_up"
@@ -89,7 +89,7 @@
     {
       "id": "main_pump",
       "flow_l_min": 10,
-      "name": "메인 순환펌프",
+      "name": "Main circulation pump",
       "type": "circulation_pump",
       "functions": [
         "flow_up",
@@ -114,7 +114,7 @@
     },
     {
       "id": "oxygen_pump",
-      "name": "산소펌프",
+      "name": "Oxygen pump",
       "type": "aerator",
       "functions": [
         "oxygen_supply"
@@ -128,7 +128,7 @@
     },
     {
       "id": "vent_fan",
-      "name": "환풍기",
+      "name": "Ventilation fan",
       "type": "ventilation_fan",
       "functions": [
         "air_exchange",
@@ -149,7 +149,7 @@
     },
     {
       "id": "nutrient_doser",
-      "name": "양액 공급 펌프",
+      "name": "Nutrient solution pump",
       "type": "dosing_pump",
       "functions": [
         "ec_up"
@@ -172,7 +172,7 @@
     },
     {
       "id": "fresh_water_valve",
-      "name": "급수 밸브 (희석)",
+      "name": "Water valve (dilution)",
       "type": "fresh_water_valve",
       "functions": [
         "ec_down"

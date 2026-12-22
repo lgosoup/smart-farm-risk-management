@@ -151,7 +151,7 @@ class ThresholdController(Controller):
     """Deadband thresholds around crop targets plus fixed circulation timer."""
 
     label = "A"
-    name = "고정 임계값"
+    name = "Fixed thresholds"
 
     def __init__(self, facility: Facility, crop: CropModel, pump_timer_fraction: float = 0.67) -> None:
         self.facility = facility
@@ -812,16 +812,16 @@ def _energy_info(e: Optional[CandidateEnergy], rated_kwh: float) -> Dict[str, ob
 
 # ----------------------------------------------------------------------------
 CONTROLLER_LABELS = {
-    "A": "흔한 방식",
-    "B": "경고 시에만 계산",
-    "C": "학습형",
-    "D": "탄소 반영",
+    "A": "Threshold baseline",
+    "B": "Alert-triggered optimizer",
+    "C": "Adaptive optimizer",
+    "D": "Carbon-aware optimizer",
 }
 CONTROLLER_DESCRIPTIONS = {
-    "A": "정해진 온도를 넘으면 장치를 켜는 방식 (비교 기준)",
-    "B": "경고가 뜰 때만 계산하고 장치 효과를 배우지 않는 방식 (참고용)",
-    "C": "매시간 계산하고 장치 효과를 스스로 배워, 적정 범위를 지키며 전기를 덜 쓰는 방식",
-    "D": "학습형에 시간대별 탄소·요금 반영과 저수조 예냉을 더해, 같은 전기도 깨끗하고 싼 시간에 쓰는 방식",
+    "A": "Turns devices on at fixed temperature thresholds; used as the comparison baseline.",
+    "B": "Optimizes only when an alert is raised and does not learn device effects; reference controller.",
+    "C": "Optimizes every hour and learns device effects to maintain target ranges while reducing energy use.",
+    "D": "Adds hourly carbon and price signals plus reservoir pre-cooling to the adaptive optimizer.",
 }
 DEFAULT_CONTROLLERS = ("A", "C", "D")
 _ALIASES = {

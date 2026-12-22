@@ -1,7 +1,7 @@
 {
   "facility_id": "heated_rack",
-  "name": "난방 가능한 소형 수경 랙 (임시 시설)",
-  "description": "제주 겨울 난방 비교용 임시 시설. small_rack에서 펠티어를 빼고 히트펌프(냉난방)와 경유 백업 온풍기를 넣었다. 외피(envelope) 크기는 평가 대상(1번) 확정 전 임시값이다. fuel_heater의 power_w는 연료 투입 전력(열출력/효율)으로, 최적화기가 연료 사용을 에너지 비용으로 보게 하려는 값이다. 물리 시뮬레이터는 이 장비를 연료로 계산하고 전기는 버너·송풍기 보조 전력만 센다.",
+  "name": "Heated small hydroponic rack (temporary facility)",
+  "description": "Temporary facility for comparing winter heating in Jeju. Replaces the Peltier device in small_rack with a heat pump for heating and cooling plus a diesel backup heater. Envelope dimensions are provisional until evaluation target 1 is confirmed. fuel_heater power_w represents fuel input power (thermal output / efficiency), allowing the optimizer to account for fuel as an energy cost. The physical simulator counts this device as fuel use and counts only auxiliary burner and blower electricity.",
   "cultivation_area_m2": 4,
   "step_minutes": 60,
   "prior_thermal_coupling": 0.1,
@@ -10,12 +10,12 @@
     "cover_area_m2": 30,
     "volume_m3": 20,
     "ach_per_hour": 0.5,
-    "note": "placeholder until 평가 대상(시설 유형·규모) is decided; UA = 4.0*30 + 0.335*0.5*20 ≈ 123 W/K"
+    "note": "Placeholder until the evaluation target (facility type and size) is decided; UA = 4.0*30 + 0.335*0.5*20 ≈ 123 W/K"
   },
   "devices": [
     {
       "id": "heat_pump_heat",
-      "name": "히트펌프 난방 (3.5 kW급, 공기 대 공기)",
+      "name": "Heat-pump heating (3.5 kW class, air-to-air)",
       "type": "heat_pump",
       "functions": [
         "water_temp_up"
@@ -39,7 +39,7 @@
     },
     {
       "id": "heat_pump_cool",
-      "name": "히트펌프 냉방 (같은 실외기, 냉방 모드)",
+      "name": "Heat-pump cooling (same outdoor unit, cooling mode)",
       "type": "heat_pump",
       "functions": [
         "water_temp_down"
@@ -63,7 +63,7 @@
     },
     {
       "id": "fuel_heater",
-      "name": "경유 온풍기 (백업 난방, 3 kW 열출력)",
+      "name": "Diesel air heater (backup heating, 3 kW thermal output)",
       "type": "fuel_heater",
       "functions": [
         "water_temp_up"
@@ -88,7 +88,7 @@
     },
     {
       "id": "main_pump",
-      "name": "메인 순환펌프",
+      "name": "Main circulation pump",
       "type": "circulation_pump",
       "functions": [
         "flow_up",
@@ -116,7 +116,7 @@
     },
     {
       "id": "oxygen_pump",
-      "name": "산소펌프",
+      "name": "Oxygen pump",
       "type": "aerator",
       "functions": [
         "oxygen_supply"
@@ -131,7 +131,7 @@
     },
     {
       "id": "vent_fan",
-      "name": "환풍기",
+      "name": "Ventilation fan",
       "type": "ventilation_fan",
       "functions": [
         "air_exchange",
@@ -154,7 +154,7 @@
     },
     {
       "id": "nutrient_doser",
-      "name": "양액 공급 펌프",
+      "name": "Nutrient solution pump",
       "type": "dosing_pump",
       "functions": [
         "ec_up"
@@ -179,7 +179,7 @@
     },
     {
       "id": "fresh_water_valve",
-      "name": "급수 밸브 (희석)",
+      "name": "Water valve (dilution)",
       "type": "fresh_water_valve",
       "functions": [
         "ec_down"

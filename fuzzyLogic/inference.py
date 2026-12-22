@@ -107,7 +107,7 @@ def infer(
         )
 
         # collect warning-like firings for R12 meta
-        if rule.rule_id in warning_rule_policies["warning_rules"] and label in {"경고", "위험"}:
+        if rule.rule_id in warning_rule_policies["warning_rules"] and label in {"Warning", "Danger"}:
             warning_strengths.append(strength)
 
     # 2) Optional delta policy: sudden change adds warning weight
@@ -121,11 +121,11 @@ def infer(
             synthetic_rule = Rule(
                 rule_id="DELTA",
                 premise=None,  # type: ignore[arg-type]
-                conclusion_label="경고",
-                human_readable_reason=f"급변 감지({','.join(triggered)}) → 경고 가중",
+                conclusion_label="Warning",
+                human_readable_reason=f"Rapid change detected ({', '.join(triggered)}); warning weight added.",
             )
             clipped = _apply_rule_to_output(synthetic_rule, delta_weight, universe, output_cfgs)
-            per_label_clipped["경고"] = [max(a, b) for a, b in zip(per_label_clipped["경고"], clipped)]
+            per_label_clipped["Warning"] = [max(a, b) for a, b in zip(per_label_clipped["Warning"], clipped)]
             fired_rules.append(
                 {
                     "rule_id": synthetic_rule.rule_id,
@@ -172,8 +172,8 @@ def infer(
             strength = min(strength, mx) if mx > 0 else strength
             _apply_ts_synthetic(
                 "TS_TREND",
-                str(labels.get("trend", "경고")),
-                f"시계열 추세 감지({','.join(trend_flags)}) → 가중",
+                str(labels.get("trend", "Warning")),
+                f"Time-series trend detected ({', '.join(trend_flags)}); risk weight added.",
                 strength,
             )
 
@@ -186,8 +186,8 @@ def infer(
             strength = min(strength, mx) if mx > 0 else strength
             _apply_ts_synthetic(
                 "TS_VOL",
-                str(labels.get("volatility", "주의")),
-                f"시계열 변동성 감지({','.join(vol_flags)}) → 가중",
+                str(labels.get("volatility", "Caution")),
+                f"Time-series volatility detected ({', '.join(vol_flags)}); risk weight added.",
                 strength,
             )
 
@@ -200,8 +200,8 @@ def infer(
             strength = min(strength, mx) if mx > 0 else strength
             _apply_ts_synthetic(
                 "TS_PERSIST",
-                str(labels.get("persistence", "경고")),
-                f"위험 징후 지속 감지({','.join(persist_flags)}) → 가중",
+                str(labels.get("persistence", "Warning")),
+                f"Persistent risk condition detected ({', '.join(persist_flags)}); risk weight added.",
                 strength,
             )
 
@@ -214,8 +214,8 @@ def infer(
             strength = min(strength, mx) if mx > 0 else strength
             _apply_ts_synthetic(
                 "TS_SPIKE",
-                str(labels.get("spike", "경고")),
-                f"단기 급변(스파이크) 감지({','.join(spike_flags)}) → 가중",
+                str(labels.get("spike", "Warning")),
+                f"Short-term spike detected ({', '.join(spike_flags)}); risk weight added.",
                 strength,
             )
 
@@ -228,8 +228,8 @@ def infer(
             strength = min(strength, mx) if mx > 0 else strength
             _apply_ts_synthetic(
                 "TS_RECOVERY_FAIL",
-                str(labels.get("recovery_fail", "경고")),
-                f"회복 실패 징후 감지({','.join(rf_flags)}) → 가중",
+                str(labels.get("recovery_fail", "Warning")),
+                f"Failed recovery detected ({', '.join(rf_flags)}); risk weight added.",
                 strength,
             )
 
@@ -240,13 +240,13 @@ def infer(
         strength = warning_rule_policies["promote_strength"]
         r12_rule = build_rules(cfg)["R12"]
         clipped = _apply_rule_to_output(r12_rule, strength, universe, output_cfgs)
-        per_label_clipped["위험"] = [max(a, b) for a, b in zip(per_label_clipped["위험"], clipped)]
+        per_label_clipped["Danger"] = [max(a, b) for a, b in zip(per_label_clipped["Danger"], clipped)]
         fired_rules.append(
             {
                 "rule_id": "R12",
                 "firing_strength": strength,
                 "human_readable_reason": r12_rule.human_readable_reason,
-                "conclusion_label": "위험",
+                "conclusion_label": "Danger",
             }
         )
 
@@ -263,25 +263,25 @@ def infer(
     # 5) Fallback: if nothing fired (or aggregated is empty), avoid misleading output
     max_peak = max(label_peaks.values()) if label_peaks else 0.0
     if (not fired_rules) and max_peak <= cfg["rule_execution"]["tolerance"]:
-        fallback_label = cfg["rule_execution"].get("fallback_label", "경계")
+        fallback_label = cfg["rule_execution"].get("fallback_label", "Watch")
         fallback_score = float(cfg["rule_execution"].get("fallback_score", 50.0))
         risk_score = fallback_score
         score_membership = {ocfg.label: evaluate(ocfg.shape, ocfg.points, risk_score) for ocfg in output_cfgs}
         return risk_score, fallback_label, score_membership, label_peaks, fired_rules
 
     # 6) Label decision: pick label with max membership at the score; ties → higher risk
-    label_order = {label: idx for idx, label in enumerate(["매우안정", "안정", "경계", "주의", "경고", "위험"])}
+    label_order = {label: idx for idx, label in enumerate(["Very Stable", "Stable", "Watch", "Caution", "Warning", "Danger"])}
     best_label = max(score_membership.items(), key=lambda kv: (kv[1], label_order[kv[0]]))[0]
 
-    # 7) Conservative policy: promote to "위험" if danger signals are strong enough
+    # 7) Conservative policy: promote to Danger if danger signals are strong enough
     danger_score_threshold = 70.0
     danger_peak_threshold = 0.6
     danger_rule_threshold = 0.6
 
-    danger_peak = float(label_peaks.get("위험", 0.0))
+    danger_peak = float(label_peaks.get("Danger", 0.0))
     max_danger_rule = 0.0
     for r in fired_rules:
-        if r.get("conclusion_label") == "위험":
+        if r.get("conclusion_label") == "Danger":
             max_danger_rule = max(max_danger_rule, float(r.get("firing_strength", 0.0)))
 
     promote_to_danger = (
@@ -289,17 +289,16 @@ def infer(
         or (max_danger_rule >= danger_rule_threshold)
     )
 
-    if promote_to_danger and best_label in {"경계", "주의", "경고"}:
-        best_label = "위험"
+    if promote_to_danger and best_label in {"Watch", "Caution", "Warning"}:
+        best_label = "Danger"
 
-    # Same policy one level down: a strongly fired 경고 rule must not be diluted
-    # to 경계/주의 by weaker boundary rules in the centroid (R22–R30).
+    # A strongly fired warning rule must not be diluted by weaker boundary rules.
     warning_rule_threshold = 0.6
     max_warning_rule = max(
-        (float(r.get("firing_strength", 0.0)) for r in fired_rules if r.get("conclusion_label") == "경고"),
+        (float(r.get("firing_strength", 0.0)) for r in fired_rules if r.get("conclusion_label") == "Warning"),
         default=0.0,
     )
-    if max_warning_rule >= warning_rule_threshold and best_label in {"매우안정", "안정", "경계", "주의"}:
-        best_label = "경고"
+    if max_warning_rule >= warning_rule_threshold and best_label in {"Very Stable", "Stable", "Watch", "Caution"}:
+        best_label = "Warning"
 
     return risk_score, best_label, score_membership, label_peaks, fired_rules

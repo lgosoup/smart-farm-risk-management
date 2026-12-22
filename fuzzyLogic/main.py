@@ -6,7 +6,7 @@ Features:
 - Inputs are stored as JSONL history (raw sensor values; no modification).
 - Time-series flags are computed from recent input history and included in the packet.
 - Sensor integrity flags are computed (flags only; no clipping) and included in the packet.
-- Alert escalation is applied to action_key based on recent repeated 위험 labels.
+- Alert escalation is applied to action_key based on repeated recent Danger labels.
 - JSONL retention trimming is applied to keep files bounded.
 """
 from __future__ import annotations
@@ -28,6 +28,7 @@ from fuzzify import (
 )
 from inference import infer
 from input_loader import load_inputs
+from labels import normalize_risk_label
 
 _DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
@@ -102,7 +103,7 @@ def _extract_recent_risk_labels(history_packets: List[Dict[str, object]], max_n:
         if isinstance(risk, dict):
             lbl = risk.get("risk_label")
             if isinstance(lbl, str):
-                labels.append(lbl)
+                labels.append(normalize_risk_label(lbl))
     return labels
 
 

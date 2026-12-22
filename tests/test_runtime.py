@@ -315,7 +315,7 @@ def test_app_main_degrades_without_llm(tmp_path, monkeypatch, capsys):
         app.main()
     assert ei.value.code == 2
     out = capsys.readouterr().out
-    assert "[상태] 경고" in out and "LLM 해설 생략" in out and "수온 높음" in out
+    assert "[Status] Warning" in out and "LLM 해설 생략" in out and "수온 높음" in out
 
 
 def test_app_prints_prompt_schema_evidence(capsys):
@@ -355,11 +355,11 @@ def test_describe_ts_flag_direction_and_variable(st_app):
 
     cfg = load_config()
     d = st_app._describe_ts_flag("TS_TREND_water_temperature_UP", cfg)
-    assert d["variable"] == "수온" and d["meaning"].startswith("추세 상승")
+    assert d["variable"] == "Water Temperature" and d["meaning"].startswith("Trend rising")
     d = st_app._describe_ts_flag("TS_RECOVERY_FAIL_flow_ratio", cfg)
-    assert d["variable"] == "유량비" and d["meaning"] == "회복 실패"
+    assert d["variable"] == "Flow Ratio" and d["meaning"] == "Failed recovery"
     d = st_app._describe_ts_flag("TS_PERSIST_water_temperature_HIGH", cfg)
-    assert d["meaning"] == "지속 높음"
+    assert d["meaning"] == "Persistent high"
 
 
 def test_display_label_covers_config_labels(st_app):
@@ -370,10 +370,9 @@ def test_display_label_covers_config_labels(st_app):
     for v in cfg["variables"].values():
         for vc in (v.values() if isinstance(v, dict) else [v]):
             labels.update(s.label for s in vc.shapes)
-    src = (ROOT / "streamlit_app.py").read_text(encoding="utf-8")
-    missing = [lbl for lbl in labels if f'"{lbl}":' not in src]
-    assert not missing, f"labels missing from _display_label map: {missing}"
-    assert st_app._display_label("매우안정") == "매우 안전"
+    # labels are English already: shown as they are, and none left in Korean
+    assert labels and all(st_app._display_label(lbl) == lbl and lbl.isascii() for lbl in labels), labels
+    assert st_app._display_label("매우안정") == "Very Stable"
     assert st_app._label_color("매우안정") == "#2E7D32"
 
 
@@ -397,7 +396,7 @@ def test_streamlit_smoke_and_out_of_range_input(tmp_path, st_app):
 def test_streamlit_session_history_uses_previous_sample(tmp_path, st_app):
     repo = _copy_repo(tmp_path / "repo")
     at = _app_test(repo).run()
-    at.sidebar.selectbox[1].select("세션(임시)").run()  # appends sample #1 (water_temperature=default)
+    at.sidebar.selectbox[1].select("Session (temporary)").run()  # appends sample #1 (water_temperature=default)
     wt = at.sidebar.number_input(key="input_water_temperature")
     wt.set_value(float(wt.value) + 10.0).run()  # +10 C jump vs previous session sample
     assert not at.exception, [e.value for e in at.exception]
