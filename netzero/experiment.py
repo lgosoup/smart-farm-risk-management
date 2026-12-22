@@ -45,7 +45,8 @@ from hydroponic_env.metrics import paired_seed_differences, summarize_samples
 from .energy_estimate import EnergyEstimator
 from .run_info import run_info
 from .criteria import Criteria
-from .temperature_schedule import air_schedule
+from .power import SITES
+from .temperature_schedule import DEFAULT_SUN_HOURS, air_schedule
 from .safety import DEFAULT_POLICY, Safety, SafetyPolicy, add_safety_options
 from hydroponic_env.scenarios import ScenarioEvent, WeatherGridScenario, build_climate_scenario
 
@@ -735,8 +736,10 @@ def run_physical_episode(
     ))
     safety = Safety(crop_model, safety_policy) if crop in ("lettuce", "basil") else None
     total_steps = len(scenario.weather)
-    # the same time-of-day air band for every controller, from the crop's ranges and the sun times
-    schedule = air_schedule(scenario.weather, Criteria.from_crop(crop_model), step_minutes)
+    # the same time-of-day air band for every controller, from the crop's ranges and the clock
+    schedule = air_schedule(scenario.weather, Criteria.from_crop(crop_model),
+                            place=SITES[climate][:2] if hourly_weather is not None and climate in SITES else None,
+                            clock_sun=(clim.sunrise, clim.sunset) if clim is not None else DEFAULT_SUN_HOURS)
     observation_frame = environment_adapter.reset(
         seed=seed,
         decision_id="physical:step-0",

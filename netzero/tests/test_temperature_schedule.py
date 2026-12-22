@@ -1,4 +1,5 @@
 """Step 25: one time-of-day air band for both controllers, and the extended simple rules."""
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -8,7 +9,8 @@ from netzero.controllers import Context, make_controller
 from netzero.criteria import Criteria
 from netzero.fuzzy import get_crop_model
 from netzero.grid import load_grid
-from netzero.temperature_schedule import AirBand, air_schedule
+from netzero.power import SITES
+from netzero.temperature_schedule import AirBand, air_schedule, sun_hours
 from netzero.tests.test_safety_alignment import _greenhouse
 
 T0 = datetime(2023, 8, 1, tzinfo=timezone(timedelta(hours=7)))
@@ -19,7 +21,7 @@ OBS = {"water_temperature": 24.0, "flow_ratio": 1.0, "EC": 1.3, "turbidity": 0.4
 
 
 def bands(crop="basil"):
-    return air_schedule(WEATHER, Criteria.from_crop(get_crop_model(crop)), 15)
+    return air_schedule(WEATHER, Criteria.from_crop(get_crop_model(crop)))
 
 
 def test_phases_follow_the_sun():
@@ -27,7 +29,7 @@ def test_phases_follow_the_sun():
     assert [b[i].phase for i in (0, 15, 16, 23, 24, 71, 72, 79, 80, 95, 111, 112)] == [
         "night", "night", "warmup", "warmup", "day", "day", "dusk", "dusk", "night", "night", "night", "warmup"]
     warm = [x.lo for x in b[16:25]]
-    assert warm == sorted(warm) and b[15].lo < warm[0]
+    assert warm == sorted(warm) and b[15].lo <= warm[0] < warm[-1]
     assert b[85].hi < b[75].hi and b[85].lo < b[75].lo   # the night is cooler than dusk
 
 
@@ -45,8 +47,32 @@ def test_band_never_leaves_the_crop_range(crop):
             assert band.lo <= band.hi
 
 
+@pytest.mark.parametrize("place", [None, SITES["danang"][:2]])
+def test_later_sunlight_never_changes_an_earlier_target(place):
+    criteria = Criteria.from_crop(get_crop_model("basil"))
+    base = air_schedule(WEATHER, criteria, place)
+    for now in (10, 16, 24, 40, 71, 80, 100):
+        for sun in (0.0, 900.0):
+            later = [p if i <= now else replace(p, solar_w_m2=sun) for i, p in enumerate(WEATHER)]
+            assert air_schedule(later, criteria, place)[:now + 1] == base[:now + 1]
+
+
+def test_sunrise_and_sunset_come_from_the_date_and_the_place():
+    """Against published times: Jeju 1 Jan about 07:38 and 17:36, Da Nang 1 Aug about 05:32 and 18:17."""
+    jeju = sun_hours(datetime(2023, 1, 1, tzinfo=timezone(timedelta(hours=9))), *SITES["jeju"][:2])
+    danang = sun_hours(datetime(2023, 8, 1, tzinfo=timezone(timedelta(hours=7))), *SITES["danang"][:2])
+    assert jeju == pytest.approx((7 + 38 / 60, 17 + 36 / 60), abs=0.15)
+    assert danang == pytest.approx((5 + 32 / 60, 18 + 17 / 60), abs=0.15)
+
+
+def test_outdoor_co2_must_be_a_real_concentration():
+    for bad in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            WeatherPoint(outdoor_co2_ppm=bad)
+
+
 def test_no_schedule_without_times():
-    assert air_schedule([WeatherPoint()], Criteria.from_crop(get_crop_model("basil")), 15) is None
+    assert air_schedule([WeatherPoint()], Criteria.from_crop(get_crop_model("basil"))) is None
 
 
 class _Climate:

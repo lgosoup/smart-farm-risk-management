@@ -55,6 +55,8 @@ class WeatherPoint:
             raise ValueError("weather.relative_humidity_pct must be in [0, 100]")
         if self.solar_w_m2 < 0 or self.wind_speed_m_s < 0 or self.rainfall_mm_h < 0:
             raise ValueError("weather radiation, wind, and rainfall must be non-negative")
+        if not (math.isfinite(self.outdoor_co2_ppm) and self.outdoor_co2_ppm >= 0):
+            raise ValueError("weather.outdoor_co2_ppm must be a finite, non-negative number")
 
 
 @dataclass(frozen=True)
