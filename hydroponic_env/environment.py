@@ -119,6 +119,7 @@ class HydroponicEnvironment:
                 (weather or self.config.default_weather).relative_humidity_pct,
                 self.config.air_pressure_kpa,
             ),
+            air_co2_ppm=(weather or self.config.default_weather).outdoor_co2_ppm,
             canopy_temperature_c=self.config.initial_air_temperature_c,
             dissolved_oxygen_mg_l=self.config.reservoir.initial_do_mg_l,
             alkalinity_meq_l=self.config.reservoir.initial_alkalinity_meq_l,
@@ -281,6 +282,7 @@ class HydroponicEnvironment:
         ion_flows: Dict[str, Dict[str, float]] = {}
         water_residual = 0.0
         vapor_residual = 0.0
+        co2_residual = 0.0
         completed_days = []
         pump_ids = self.pump_ids()
         protected_seconds = 0.0
@@ -521,11 +523,14 @@ class HydroponicEnvironment:
                 state, self.config, active_weather, outputs, equipment, dt_seconds, actual_transpiration
             )
             totals["condensate_kg"] += rootzone_info["condensate_kg"]
-            for key in ("vapor_added_kg", "vapor_vented_kg", "vapor_removed_by_cooling_kg"):
+            for key in ("vapor_added_kg", "vapor_vented_kg", "vapor_removed_by_cooling_kg",
+                        "co2_uptake_kg", "co2_respired_kg", "co2_vented_kg"):
                 resource_deltas[key] = resource_deltas.get(key, 0.0) + rootzone_info[key]
             vapor_residual += (rootzone_info["vapor_added_kg"] - rootzone_info["vapor_vented_kg"]
                                - rootzone_info["vapor_removed_by_cooling_kg"]
                                - rootzone_info["condensate_kg"] - rootzone_info["vapor_storage_change_kg"])
+            co2_residual += (rootzone_info["co2_respired_kg"] - rootzone_info["co2_uptake_kg"]
+                             - rootzone_info["co2_vented_kg"] - rootzone_info["co2_storage_change_kg"])
             resource_deltas["transpiration_l"] = resource_deltas.get("transpiration_l", 0.0) + actual_transpiration * hours
             state.time_seconds += dt_seconds
             closed_day = self._roll_local_day()
@@ -569,6 +574,7 @@ class HydroponicEnvironment:
             "diagnostics": {
                 "water_balance_residual_l": water_residual,
                 "vapor_balance_residual_kg": vapor_residual,
+                "co2_balance_residual_kg": co2_residual,
                 "completed_days": completed_days,
                 "day_boundary_source": state.day_boundary_source,
                 "air_dry_mass_kg": self.config.effective_air_dry_mass_kg,
@@ -817,7 +823,8 @@ class HydroponicEnvironment:
     ) -> None:
         state = self._require_state()
         dt_hours = dt_seconds / 3600.0
-        c_air = self.config.thermal_capacity_air_j_k
+        c_vent = self.config.thermal_capacity_air_j_k
+        c_air = c_vent + self.config.structure_heat_capacity_j_k
         c_water = self.config.water_heat_capacity_j_k(state.reservoir_volume_l)
         self._heat_start = (state.air_temperature_c, state.water_temperature_c)
 
@@ -825,7 +832,7 @@ class HydroponicEnvironment:
             item.effects_per_hour_at_full_output.get("air_exchange_per_hour", 0.0) * outputs[equipment_id]
             for equipment_id, item in equipment.items()
         )
-        ventilation_ua = c_air * air_exchange_per_hour / 3600.0
+        ventilation_ua = c_vent * air_exchange_per_hour / 3600.0
         air_ua = self.config.envelope_ua_w_k + ventilation_ua
         if self.config.solar_floor_area_m2 is not None:
             # sun through the cover, less the part transpiration carries off as vapour

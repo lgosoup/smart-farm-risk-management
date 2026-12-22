@@ -91,6 +91,7 @@ def aerator_kla_per_hour(power_w: float, volume_l: float, scale: float = 1.0) ->
 # ---------------------------------------------------------------------------
 U_COVER_W_M2K = {"double_pe": 4.0, "single_glass": 6.2}
 AIR_HEAT_CAPACITY_J_M3K = 1.2 * 1005.0
+GREENHOUSE_HEAT_CAPACITY_J_M2K = 30000.0  # air and construction per m2 of floor (van Henten; arXiv:2612.26788 Table A.1)
 DRY_AIR_GAS_CONSTANT_J_KG_K = 287.05
 AIR_MASS_REFERENCE_TEMPERATURE_C = 20.0
 

@@ -25,7 +25,7 @@ from netzero.facility import load_facility
 
 T0 = "2026-01-01T00:00:00Z"
 DRY = WeatherPoint(outdoor_temperature_c=25.0, relative_humidity_pct=40.0, solar_w_m2=0.0)
-CROP = CropConfig(crop_id="lettuce", initial_lai=2.0, max_lai=2.0, rue_g_per_mj=0.0)
+CROP = CropConfig(crop_id="lettuce", initial_lai=2.0, max_lai=2.0, gas_exchange=False)
 
 
 def _env(**kw) -> HydroponicEnvironment:

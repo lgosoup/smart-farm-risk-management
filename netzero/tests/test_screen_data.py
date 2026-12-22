@@ -50,7 +50,7 @@ def test_initial_state_is_the_state_before_the_first_step(data, episode):
     assert initial["do_mg_l"] == pytest.approx(config["reservoir"]["initial_do_mg_l"], abs=1e-4)
     # reset fills the house with air at the first weather point's relative humidity
     assert initial["rh_pct"] == pytest.approx(data["weather"]["rh_pct"][0], abs=1e-2)
-    assert initial["dli_mol_m2"] == 0 and initial["co2_ppm"] is None
+    assert initial["dli_mol_m2"] == 0 and initial["co2_ppm"] == data["weather"]["co2_ppm"][0]
     assert data["synergy"] is None
 
 
@@ -74,6 +74,7 @@ def test_broken_files_are_refused(data):
     broken(lambda d: d["runs"].clear())
     broken(lambda d: d["runs"][0]["state"].__setitem__("lai", None))
     broken(lambda d: d["runs"][0]["state"].pop("lai"))
+    broken(lambda d: d["runs"][0]["state"].__setitem__("co2_ppm", None))
     broken(lambda d: d["runs"][0]["device_output"].__setitem__("vent_fan", None))
     broken(lambda d: d["runs"][0]["device_on"].pop("vent_fan"))
     broken(lambda d: d["initial"].__setitem__("rh_pct", None))

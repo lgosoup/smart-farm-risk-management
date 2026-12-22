@@ -139,7 +139,7 @@ def test_losses_are_split_and_scaled_together_when_short():
 
 
 def test_crop_ion_uptake_scales_with_area():
-    crop = CropConfig(crop_id="lettuce", initial_lai=1.0, rue_g_per_mj=0.0, transpiration_l_per_m2_h_kpa=0.0,
+    crop = CropConfig(crop_id="lettuce", initial_lai=1.0, gas_exchange=False, transpiration_l_per_m2_h_kpa=0.0,
                       ion_uptake_g_per_kg_hour={"N": 1.0})
     uptakes = []
     for area in (1.0, 2.0):

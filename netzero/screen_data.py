@@ -33,7 +33,6 @@ STATES = {
 STATE_FIELDS = {"air_c": "air_temperature_c", "co2_ppm": "air_co2_ppm", "water_c": "water_temperature_c",
                 "do_mg_l": "dissolved_oxygen_mg_l", "dli_mol_m2": "daily_dli_mol_m2",
                 "lai": "lai", "biomass_kg_m2": "biomass_kg_m2"}
-OPTIONAL_STATES = ("co2_ppm",)   # null until the model computes it (step 24)
 WEATHER = {"air_c": "outdoor_temperature_c", "rh_pct": "relative_humidity_pct",
            "solar_w_m2": "solar_w_m2", "wind_m_s": "wind_speed_m_s", "co2_ppm": "outdoor_co2_ppm"}
 CUMULATIVE = {"electricity_kwh": ("total_load_kwh",), "fuel_kwh": ("fuel_kwh",),
@@ -50,7 +49,7 @@ def _round(value: Optional[float]) -> Optional[float]:
 
 
 def _state(state: Mapping[str, float], pressure_kpa: float) -> Dict[str, Optional[float]]:
-    out = {k: _round(state.get(field)) for k, field in STATE_FIELDS.items()}
+    out = {k: _round(state[field]) for k, field in STATE_FIELDS.items()}
     out["rh_pct"] = _round(relative_humidity_pct(
         state["air_temperature_c"], state["air_humidity_ratio_kg_kg"], pressure_kpa))
     return out
@@ -80,7 +79,7 @@ def _run(result: EpisodeResult, facility: Facility, device_set: str) -> Dict[str
         "controller": CONTROLLERS[result.controller],
         "device_set": device_set,
         "devices": [{"id": d.id, "type": d.type, "name": d.name} for d in facility.devices],
-        "state": {k: None if states[0][k] is None else [s[k] for s in states] for k in STATES},
+        "state": {k: [s[k] for s in states] for k in STATES},
         "device_on": {d.id: [int(row["action"]["feasible"][d.id] > 0) for row in trace]
                       for d in facility.devices},
         "device_output": {d.id: [_round(row["action"]["actual_average_output"][d.id]) for row in trace]
@@ -183,7 +182,7 @@ def validate(data: Mapping[str, object]) -> None:
     keys("targets", data["targets"], [k for k, (_, name) in STATES.items() if name])
     keys("initial", data["initial"], STATES)
     for k, v in data["initial"].items():
-        if not (v is None and k in OPTIONAL_STATES) and not (v is not None and math.isfinite(v)):
+        if v is None or not math.isfinite(v):
             raise ValueError(f"initial.{k}: missing or non-finite value")
     if not data["runs"]:
         raise ValueError("no runs")
@@ -205,8 +204,6 @@ def validate(data: Mapping[str, object]) -> None:
             keys(f"{name}.{group}", run[group], expected)
             for k, v in run[group].items():
                 if v is None:
-                    if group == "state" and k in OPTIONAL_STATES:
-                        continue
                     raise ValueError(f"{name}.{group}.{k}: missing")
                 series(f"{name}.{group}.{k}", v)
         keys(f"{name}.summary", run["summary"], [*SUMMARY, "fuel_kwh", "rates"])

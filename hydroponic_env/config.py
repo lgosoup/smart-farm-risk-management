@@ -81,7 +81,7 @@ class CropConfig:
     target_ranges: Mapping[str, Tuple[float, float]] = field(default_factory=dict)
     base_temperature_c: float = 5.0
     upper_temperature_c: float = 35.0
-    rue_g_per_mj: float = 2.5
+    gas_exchange: bool = True  # photosynthesis and respiration (hydroponic_env.photosynthesis)
     specific_leaf_area_m2_per_kg: float = 20.0
     extinction_coefficient: float = 0.7
     max_lai: float = 8.0
@@ -99,8 +99,8 @@ class CropConfig:
                 raise ValueError(f"crop.target_ranges.{name} must be an ordered pair")
         if self.upper_temperature_c <= self.base_temperature_c:
             raise ValueError("crop.upper_temperature_c must exceed base temperature")
-        if self.rue_g_per_mj < 0 or self.specific_leaf_area_m2_per_kg <= 0:
-            raise ValueError("crop growth coefficients must be non-negative")
+        if self.specific_leaf_area_m2_per_kg <= 0:
+            raise ValueError("crop.specific_leaf_area_m2_per_kg must be positive")
         if self.extinction_coefficient <= 0 or self.max_lai < 0 or not 0 <= self.initial_lai <= self.max_lai:
             raise ValueError("crop canopy parameters are invalid")
         if self.transpiration_l_per_m2_h_kpa < 0 or self.stress_recovery_tau_hours <= 0:
@@ -421,6 +421,8 @@ class EnvironmentConfig:
         default_factory=lambda: {"pH": 6.15, "EC": 1.5, "turbidity": 0.5}
     )
     thermal_capacity_air_j_k: float = 100000.0
+    # structure and floor surface that warm and cool with the air; ventilation replaces only the air
+    structure_heat_capacity_j_k: float = 0.0
     thermal_capacity_water_j_k: Optional[float] = None
     envelope_ua_w_k: float = 30.0
     # Sunlight. With solar_floor_area_m2 set, the sun entering through the cover is
@@ -486,6 +488,8 @@ class EnvironmentConfig:
             raise ValueError("decision and physics intervals must be positive")
         if self.thermal_capacity_air_j_k <= 0:
             raise ValueError("thermal_capacity_air_j_k must be positive")
+        if not (math.isfinite(self.structure_heat_capacity_j_k) and self.structure_heat_capacity_j_k >= 0):
+            raise ValueError("structure_heat_capacity_j_k must be finite and nonnegative")
         if self.thermal_capacity_water_j_k is not None and self.thermal_capacity_water_j_k <= 0:
             raise ValueError("thermal_capacity_water_j_k must be positive")
         if self.envelope_ua_w_k < 0 or self.water_air_ua_w_k < 0:
@@ -586,6 +590,13 @@ class EnvironmentConfig:
                 if self.solar_floor_area_m2 is not None else
                 {"treatment": "legacy effective gain area; transpiration does not cool the air",
                  "air_solar_gain_m2": self.air_solar_gain_m2, "quality": "assumed"}),
+            "heat_capacity": {
+                "air_j_k": self.thermal_capacity_air_j_k, "structure_j_k": self.structure_heat_capacity_j_k,
+                "quality": quality("structure_heat_capacity_j_k")},
+            "indoor_co2": {
+                "treatment": "photosynthesis, respiration, leaks and fan exchange; outdoor air at the weather's ppm",
+                "source": "van Henten lettuce greenhouse model, coefficients in hydroponic_env.photosynthesis",
+                "not_modelled": ["CO2 enrichment", "heater flue gas indoors (vented outside)"]},
             "infiltration": {
                 "per_hour": self.infiltration_per_hour,
                 "treatment": "moisture only; its sensible heat is part of envelope_ua_w_k"},
@@ -954,10 +965,14 @@ def config_from_netzero_facility(
     floor_area = envelope.get("floor_area_m2") if envelope else None
     floor_area = float(floor_area) if floor_area is not None else None
     infiltration = float(envelope.get("ach_per_hour", 0.5)) if envelope else 0.0
-    transmittance, solar_params = 1.0, {}
+    transmittance, structure, solar_params = 1.0, 0.0, {}
     if floor_area is not None:
         transmittance = float(envelope["solar_transmittance"])
+        structure = max(0.0, ed.GREENHOUSE_HEAT_CAPACITY_J_M2K * floor_area - air_capacity)
         solar_params = {
+            "structure_heat_capacity_j_k": ParameterValue(
+                structure, "J/K", "literature",
+                "van Henten model: air and construction 30 kJ/(m2 K) of floor, less the air"),
             "cover_solar_transmittance": ParameterValue(
                 transmittance, "1", "literature", str(envelope["solar_transmittance_source"])),
             "solar_floor_area_m2": ParameterValue(floor_area, "m2", "estimated", "facility envelope block"),
@@ -978,6 +993,7 @@ def config_from_netzero_facility(
         cultivation_area_m2=area_m2,
         envelope_ua_w_k=ua,
         solar_floor_area_m2=floor_area,
+        structure_heat_capacity_j_k=structure,
         cover_solar_transmittance=transmittance,
         infiltration_per_hour=infiltration,
         water_air_ua_w_k=5.0,

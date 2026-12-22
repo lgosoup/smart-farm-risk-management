@@ -207,7 +207,6 @@ class PhysicalMilestoneTests(unittest.TestCase):
             facility_id="crop-test",
             crop=CropConfig(
                 crop_id="lettuce",
-                rue_g_per_mj=5.0,
                 initial_lai=0.5,
                 target_ranges={"water_temperature": (18.0, 26.0), "DO": (5.0, 10.0)},
             ),

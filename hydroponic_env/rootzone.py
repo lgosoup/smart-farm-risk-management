@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Mapping
 
+from . import photosynthesis
 from .equipment_data import (
     DO_THETA, HP_COOL_COIL_HUMIDITY_KG_KG, HP_COOL_RATED_HUMIDITY_KG_KG, do_saturation_mg_l,
 )
@@ -224,10 +225,17 @@ def advance_rootzone_crop(
         mean_temp = min(crop.upper_temperature_c, state.air_temperature_c)
         gdd = max(0.0, mean_temp - crop.base_temperature_c) * dt_hours / 24.0
         state.gdd_c_days += gdd
-        par_mj_m2 = absorbed_par_w * dt_seconds / 1e6
         stress_factor = math.exp(-sum(stress_severity.values()))
-        growth_kg_m2 = crop.rue_g_per_mj * par_mj_m2 * stress_factor / 1000.0
-        state.biomass_kg_m2 = max(0.0, state.biomass_kg_m2 + growth_kg_m2)
+        exchanging = crop.gas_exchange
+    else:
+        stress_factor, exchanging = 0.0, False
+    state.air_co2_ppm, new_biomass, co2_flows = photosynthesis.step(
+        state.air_co2_ppm, state.biomass_kg_m2 if exchanging else 0.0, outdoor_ppm=weather.outdoor_co2_ppm,
+        par_w_m2=ppfd_total * config.photon_energy_j_per_umol, air_c=state.air_temperature_c,
+        growth_factor=stress_factor, exchange_per_hour=ventilation, air_dry_mass_kg=air_mass,
+        area_m2=config.cultivation_area_m2, dt_seconds=dt_seconds)
+    if exchanging:
+        state.biomass_kg_m2 = new_biomass
         state.lai = min(crop.max_lai, state.biomass_kg_m2 * crop.specific_leaf_area_m2_per_kg)
 
     return {
@@ -240,6 +248,7 @@ def advance_rootzone_crop(
         "vapor_vented_kg": vapor_vented_kg,
         "vapor_removed_by_cooling_kg": vapor_removed_kg,
         "vapor_storage_change_kg": vapor_storage_change_kg,
+        **co2_flows,
         "do_saturation_mg_l": do_sat,
         "ec_temperature_compensated_mS_cm": ec_temp_compensated,
     }

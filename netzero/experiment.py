@@ -259,7 +259,8 @@ _CRITERIA_TO_GROWTH = {"water_temperature": "water_temperature", "humidity": "RH
 def growth_proxy_interpretation(crop_config: CropConfig, crop_model) -> Dict[str, object]:
     """What the biomass proxy uses, per variable, and what it does not (step 15).
 
-    The proxy is RUE x absorbed PAR x exp(-sum of stress severities): a relative
+    The proxy is photosynthesis (light, CO2, temperature) x exp(-sum of stress
+    severities) less respiration, from a published lettuce model: a relative
     indicator of growth conditions, not a yield. Its stress ranges are the crop's
     fuzzy stable cores (crop_model.optimal_ranges), not the safety criteria; no
     growth coefficient, danger line or one-sided bound is added here."""
@@ -279,8 +280,9 @@ def growth_proxy_interpretation(crop_config: CropConfig, crop_model) -> Dict[str
                       "criteria_bounds": list(bounds) if bounds is not None else None}
     in_growth = {k for k, v in _CRITERIA_TO_GROWTH.items() if v in used}
     return {
-        "proxy": "biomass_proxy = RUE x absorbed PAR x exp(-sum stress); relative indicator, not yield",
+        "proxy": "biomass_proxy = photosynthesis(light, CO2, air temperature) x exp(-sum stress) - respiration; relative indicator, not yield",
         "light": "absorbed PAR (DLI enters through light, not through a stress range)",
+        "air_temperature": "through photosynthesis and respiration, not through a stress range",
         "stress_variables": used,
         "targets_without_growth_effect": sorted(n for n in ranges if n not in GROWTH_STRESS_STATES),
         "criteria_not_in_growth": sorted(n for n in criteria.bounds if n not in in_growth),
@@ -651,7 +653,7 @@ def run_physical_episode(
         growth_stage="unspecified",
         target_ranges=crop_targets,
         parameters={
-            "rue_g_per_mj": ParameterValue(2.5, "g/MJ", "assumed", "MVP crop-growth default"),
+            "gas_exchange": ParameterValue(1.0, "1", "literature", "van Henten lettuce model, hydroponic_env.photosynthesis; not fitted to basil"),
             "specific_leaf_area_m2_per_kg": ParameterValue(20.0, "m2/kg", "assumed", "MVP crop-growth default"),
         },
     )
@@ -738,7 +740,7 @@ def run_physical_episode(
     )
     samples = {key: [] for key in (
         "step", "hour", "outdoor", "water_temperature", "air_temperature", "RH", "VPD",
-        "DO", "EC", "pH", "flow_ratio", "biomass_proxy", "LAI", "DLI", "risk",
+        "DO", "EC", "pH", "flow_ratio", "biomass_proxy", "LAI", "DLI", "CO2", "risk",
         "energy_wh", "grid_import_kwh", "carbon_kg", "cost", "unmet_load_kwh",
     )}
     initial_state = asdict(adapter.environment.state)   # before the first step
@@ -877,6 +879,7 @@ def run_physical_episode(
         samples["biomass_proxy"].append(state.biomass_kg_m2)
         samples["LAI"].append(state.lai)
         samples["DLI"].append(state.daily_dli_mol_m2)
+        samples["CO2"].append(state.air_co2_ppm)
         samples["risk"].append(evaluation.risk_score)
         samples["energy_wh"].append(float(resources.get("energy_wh", 0.0)))
         samples["grid_import_kwh"].append(float(resources.get("grid_import_kwh", 0.0)))

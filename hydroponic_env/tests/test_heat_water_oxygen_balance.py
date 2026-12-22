@@ -19,7 +19,7 @@ from hydroponic_env.rootzone import _oxygen_step
 from netzero.facility import load_facility
 
 CALM = WeatherPoint(outdoor_temperature_c=20.0, relative_humidity_pct=50.0, solar_w_m2=0.0)
-NO_CROP = CropConfig(crop_id="none", initial_lai=0.0, max_lai=0.0, rue_g_per_mj=0.0,
+NO_CROP = CropConfig(crop_id="none", initial_lai=0.0, max_lai=0.0, gas_exchange=False,
                      transpiration_l_per_m2_h_kpa=0.0)
 C_AIR = 30.0 * 1206.0
 

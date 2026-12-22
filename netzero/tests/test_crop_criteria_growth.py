@@ -105,12 +105,12 @@ def test_growth_proxy_interpretation_lists_uses_and_gaps():
     for crop in (LETTUCE, BASIL):
         config = CropConfig(crop_id=crop.crop, cultivar=crop.crop, growth_stage="u",
                             target_ranges=dict(crop.optimal_ranges),
-                            parameters={"rue_g_per_mj": ParameterValue(2.5, "g/MJ", "assumed", "x")})
+                            parameters={"gas_exchange": ParameterValue(1.0, "1", "literature", "x")})
         g = growth_proxy_interpretation(config, crop)
         assert set(g["stress_variables"]) == {"water_temperature", "pH", "EC"}
         assert set(g["targets_without_growth_effect"]) == {"flow_ratio", "turbidity"}
         assert {"air_day", "air_night", "humidity", "do", "dli"} <= set(g["criteria_not_in_growth"])
-        assert g["parameters"]["rue_g_per_mj"]["quality"] == "assumed"
+        assert g["parameters"]["gas_exchange"]["quality"] == "literature"
         ec = g["stress_variables"]["EC"]
         assert ec["source"].startswith("fuzzy") and ec["criteria_bounds"] is not None
 

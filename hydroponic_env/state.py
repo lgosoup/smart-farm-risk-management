@@ -15,6 +15,7 @@ class PhysicalState:
     ion_mass_g: Dict[str, float]
     flow_ratio: float
     air_humidity_ratio_kg_kg: float = 0.0
+    air_co2_ppm: float = 420.0
     canopy_temperature_c: float = 22.0
     dissolved_oxygen_mg_l: float = 8.0
     alkalinity_meq_l: float = 2.0
@@ -56,6 +57,7 @@ class PhysicalState:
             "ion_mass_g": dict(self.ion_mass_g),
             "flow_ratio": self.flow_ratio,
             "air_humidity_ratio_kg_kg": self.air_humidity_ratio_kg_kg,
+            "air_co2_ppm": self.air_co2_ppm,
             "canopy_temperature_c": self.canopy_temperature_c,
             "dissolved_oxygen_mg_l": self.dissolved_oxygen_mg_l,
             "alkalinity_meq_l": self.alkalinity_meq_l,
