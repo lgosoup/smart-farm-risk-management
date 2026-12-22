@@ -14,7 +14,7 @@ import json
 import math
 import statistics
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence
 
@@ -741,6 +741,7 @@ def run_physical_episode(
         "DO", "EC", "pH", "flow_ratio", "biomass_proxy", "LAI", "DLI", "risk",
         "energy_wh", "grid_import_kwh", "carbon_kg", "cost", "unmet_load_kwh",
     )}
+    initial_state = asdict(adapter.environment.state)   # before the first step
     decision_summary = _DecisionSummary()
     in_range = alert = danger = 0
     totals = {key: 0.0 for key in (
@@ -986,6 +987,7 @@ def run_physical_episode(
             "seed": seed,
             "decision_interval_minutes": step_minutes,
             "physics_step_minutes": physics_step_minutes,
+            "initial_state": initial_state,
             "learning_summary": learning_summary,
             # what fixes the condition besides the config (step 19 comparison key)
             "run_options": {"hp_curve": hp_curve, "aeration_scale": aeration_scale, "sensor_bias": sensor_bias,

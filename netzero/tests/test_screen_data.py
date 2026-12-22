@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from hydroponic_env.rootzone import relative_humidity_pct
 from netzero.criteria import Criteria
 from netzero.experiment import run_physical_episode
 from netzero.facility import load_facility
@@ -35,6 +36,21 @@ def test_file_matches_the_episode(data, episode):
     assert run["cumulative"]["co2e_kg"][-1] == pytest.approx(episode.metrics["co2e_total_kg"], abs=1e-3)
     assert run["state"]["air_c"][-1] == pytest.approx(episode.series["air_temperature"][-1], abs=1e-4)
     assert set(run["device_on"]["main_pump"]) == {1}
+    # humidity is the true air state, not the noisy sensor
+    last = episode.environment_trace[-1]["state"]
+    assert run["state"]["rh_pct"][-1] == pytest.approx(relative_humidity_pct(
+        last["air_temperature_c"], last["air_humidity_ratio_kg_kg"], 101.325), abs=1e-3)
+
+
+def test_initial_state_is_the_state_before_the_first_step(data, episode):
+    config, initial = episode.episode_config["config"], data["initial"]
+    assert initial["air_c"] == config["initial_air_temperature_c"]
+    assert initial["water_c"] == config["initial_water_temperature_c"]
+    assert initial["lai"] == config["crop"]["initial_lai"]
+    assert initial["do_mg_l"] == pytest.approx(config["reservoir"]["initial_do_mg_l"], abs=1e-4)
+    # reset fills the house with air at the first weather point's relative humidity
+    assert initial["rh_pct"] == pytest.approx(data["weather"]["rh_pct"][0], abs=1e-2)
+    assert initial["dli_mol_m2"] == 0 and initial["co2_ppm"] is None
     assert data["synergy"] is None
 
 
@@ -55,6 +71,28 @@ def test_broken_files_are_refused(data):
     broken(lambda d: d["runs"][0]["state"]["air_c"].__setitem__(3, float("nan")))
     broken(lambda d: d["runs"][0]["summary"].__setitem__("electricity_kwh", 0.0))
     broken(lambda d: d["runs"].append(d["runs"][0]))
+    broken(lambda d: d["runs"].clear())
+    broken(lambda d: d["runs"][0]["state"].__setitem__("lai", None))
+    broken(lambda d: d["runs"][0]["state"].pop("lai"))
+    broken(lambda d: d["runs"][0]["device_output"].__setitem__("vent_fan", None))
+    broken(lambda d: d["runs"][0]["device_on"].pop("vent_fan"))
+    broken(lambda d: d["initial"].__setitem__("rh_pct", None))
+
+
+def test_wrong_facility_weather_or_device_specification_is_refused(episode, criteria):
+    facility = load_facility(FACILITY)
+    with pytest.raises(ValueError, match="not the one that was run"):
+        build("t", "Test", [(episode, facility.without("vent_fan"), "basic")], criteria)
+
+    def second(edit):
+        other = copy.deepcopy(episode)
+        edit(other)
+        with pytest.raises(ValueError, match="condition"):
+            build("t", "Test", [(episode, facility, "basic"), (other, facility, "extended")], criteria)
+
+    second(lambda r: r.environment_trace[5]["exogenous"]["weather"].__setitem__("solar_w_m2", 1.0))
+    second(lambda r: r.environment_trace[5]["exogenous"]["weather"].__setitem__("timestamp", "x"))
+    second(lambda r: r.episode_config["config"]["equipment"][0].__setitem__("rated_power_w", 1.0))
 
 
 def test_runs_under_different_conditions_are_refused(episode, criteria):

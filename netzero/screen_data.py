@@ -8,6 +8,8 @@ import json
 import math
 from typing import Dict, List, Mapping, Optional, Sequence
 
+from hydroponic_env.rootzone import relative_humidity_pct
+
 from .criteria import Criteria
 from .experiment import EpisodeResult, comparison_condition
 from .facility import Facility
@@ -27,8 +29,11 @@ STATES = {
     "lai": ("m2/m2", None),
     "biomass_kg_m2": ("kg/m2", None),
 }
-SERIES = {"air_c": "air_temperature", "rh_pct": "RH", "co2_ppm": "CO2", "water_c": "water_temperature",
-          "do_mg_l": "DO", "dli_mol_m2": "DLI", "lai": "LAI", "biomass_kg_m2": "biomass_proxy"}
+# simulator state fields: the true state, not the sensor reading. rh_pct is derived from the air state.
+STATE_FIELDS = {"air_c": "air_temperature_c", "co2_ppm": "air_co2_ppm", "water_c": "water_temperature_c",
+                "do_mg_l": "dissolved_oxygen_mg_l", "dli_mol_m2": "daily_dli_mol_m2",
+                "lai": "lai", "biomass_kg_m2": "biomass_kg_m2"}
+OPTIONAL_STATES = ("co2_ppm",)   # null until the model computes it (step 24)
 WEATHER = {"air_c": "outdoor_temperature_c", "rh_pct": "relative_humidity_pct",
            "solar_w_m2": "solar_w_m2", "wind_m_s": "wind_speed_m_s", "co2_ppm": "outdoor_co2_ppm"}
 CUMULATIVE = {"electricity_kwh": ("total_load_kwh",), "fuel_kwh": ("fuel_kwh",),
@@ -44,10 +49,23 @@ def _round(value: Optional[float]) -> Optional[float]:
     return None if value is None else round(float(value), 4)
 
 
+def _state(state: Mapping[str, float], pressure_kpa: float) -> Dict[str, Optional[float]]:
+    out = {k: _round(state.get(field)) for k, field in STATE_FIELDS.items()}
+    out["rh_pct"] = _round(relative_humidity_pct(
+        state["air_temperature_c"], state["air_humidity_ratio_kg_kg"], pressure_kpa))
+    return out
+
+
+def _equipment(result: EpisodeResult) -> Dict[str, object]:
+    return {item["equipment_id"]: item for item in result.episode_config["config"]["equipment"]}
+
+
 def _run(result: EpisodeResult, facility: Facility, device_set: str) -> Dict[str, object]:
-    trace, series, m = result.environment_trace, result.series, result.metrics
-    if not trace:
-        raise ValueError("the episode must be run with with_trace=True")
+    trace, m = result.environment_trace, result.metrics
+    if {d.id for d in facility.devices} != set(_equipment(result)):
+        raise ValueError(f"the {device_set} facility is not the one that was run")
+    pressure = result.episode_config["config"]["air_pressure_kpa"]
+    states = [_state(row["state"], pressure) for row in trace]
     cumulative: Dict[str, List[float]] = {}
     for key, parts in CUMULATIVE.items():
         total, out = 0.0, []
@@ -62,11 +80,10 @@ def _run(result: EpisodeResult, facility: Facility, device_set: str) -> Dict[str
         "controller": CONTROLLERS[result.controller],
         "device_set": device_set,
         "devices": [{"id": d.id, "type": d.type, "name": d.name} for d in facility.devices],
-        "state": {k: [_round(v) for v in series[name]] if name in series else None
-                  for k, name in SERIES.items()},
-        "device_on": {d.id: [int(row["action"]["feasible"].get(d.id, 0.0) > 0) for row in trace]
+        "state": {k: None if states[0][k] is None else [s[k] for s in states] for k in STATES},
+        "device_on": {d.id: [int(row["action"]["feasible"][d.id] > 0) for row in trace]
                       for d in facility.devices},
-        "device_output": {d.id: [_round(row["action"]["actual_average_output"].get(d.id, 0.0)) for row in trace]
+        "device_output": {d.id: [_round(row["action"]["actual_average_output"][d.id]) for row in trace]
                           for d in facility.devices},
         "cumulative": cumulative,
         "summary": summary,
@@ -79,7 +96,7 @@ def _shared(result: EpisodeResult) -> str:
     config = {k: v for k, v in (ec.get("config") or {}).items() if k not in ("equipment", "facility_id")}
     policy = (ec.get("run_info") or {}).get("evaluation_policy")
     return json.dumps([result.crop, result.days, result.seed, config, policy] + [ec.get(k) for k in (
-        "grid", "events", "decision_interval_minutes", "physics_step_minutes", "run_options", "weather_source")],
+        "grid", "events", "initial_state", "decision_interval_minutes", "physics_step_minutes", "run_options", "weather_source")],
         sort_keys=True, default=str)
 
 
@@ -105,13 +122,21 @@ def build(scenario_id: str, title: str, results: Sequence[tuple], criteria: Crit
           note: str = "", marks: Sequence[Mapping[str, object]] = ()) -> Dict[str, object]:
     """results: (EpisodeResult, Facility, device_set) for every run of one scenario."""
     first = results[0][0]
+    if not all(result.environment_trace for result, _, _ in results):
+        raise ValueError("the episodes must be run with with_trace=True")
+    weather = [row["exogenous"]["weather"] for row in first.environment_trace]
+    equipment: Dict[str, object] = {}
     by_set: Dict[str, tuple] = {}
     for result, _, device_set in results:
         if _shared(result) != _shared(first):
             raise ValueError("the runs do not share the same condition")
+        if [row["exogenous"]["weather"] for row in result.environment_trace] != weather:
+            raise ValueError("the runs do not share the same condition: weather or time differs")
+        for device_id, spec in _equipment(result).items():
+            if equipment.setdefault(device_id, spec) != spec:
+                raise ValueError(f"the runs do not share the same condition: {device_id} has two specifications")
         if by_set.setdefault(device_set, comparison_condition(result)) != comparison_condition(result):
             raise ValueError(f"the {device_set} runs do not share the same condition")
-    weather = [row["exogenous"]["weather"] for row in first.environment_trace]
     targets = {}
     for key, (_, name) in STATES.items():
         if name is None:
@@ -126,8 +151,7 @@ def build(scenario_id: str, title: str, results: Sequence[tuple], criteria: Crit
         "step_minutes": config["decision_interval_minutes"], "steps": len(weather),
         "grid": config["grid"]["grid_id"], "base_commit": config["run_info"]["base_commit"],
         "units": {k: unit for k, (unit, _) in STATES.items()},
-        "initial": {"air_c": config["config"]["initial_air_temperature_c"],
-                    "water_c": config["config"]["initial_water_temperature_c"]},
+        "initial": _state(config["initial_state"], config["config"]["air_pressure_kpa"]),
         "marks": [dict(x) for x in marks],
         "weather": {k: [_round(w[name]) for w in weather] for k, name in WEATHER.items()},
         "targets": targets, "dli_target": list(criteria.bounds["dli"]),
@@ -151,6 +175,18 @@ def validate(data: Mapping[str, object]) -> None:
         if not all((v is None and allow_none) or (v is not None and math.isfinite(v)) for v in values):
             raise ValueError(f"{where}: missing or non-finite value")
 
+    def keys(where: str, found, expected) -> None:
+        if set(found) != set(expected):
+            raise ValueError(f"{where}: keys {sorted(set(found) ^ set(expected))} missing or unknown")
+
+    keys("weather", data["weather"], WEATHER)
+    keys("targets", data["targets"], [k for k, (_, name) in STATES.items() if name])
+    keys("initial", data["initial"], STATES)
+    for k, v in data["initial"].items():
+        if not (v is None and k in OPTIONAL_STATES) and not (v is not None and math.isfinite(v)):
+            raise ValueError(f"initial.{k}: missing or non-finite value")
+    if not data["runs"]:
+        raise ValueError("no runs")
     for k, v in data["weather"].items():
         series("weather." + k, v)
     for k, v in data["targets"].items():
@@ -163,13 +199,17 @@ def validate(data: Mapping[str, object]) -> None:
             raise ValueError(f"duplicate or unknown run {key}")
         seen.add(key)
         name = "/".join(key)
-        for group in ("state", "device_on", "device_output", "cumulative"):
+        ids = [d["id"] for d in run["devices"]]
+        for group, expected in (("state", STATES), ("device_on", ids), ("device_output", ids),
+                                ("cumulative", CUMULATIVE)):
+            keys(f"{name}.{group}", run[group], expected)
             for k, v in run[group].items():
-                if v is not None:   # None = the model does not compute this state
-                    series(f"{name}.{group}.{k}", v)
-        ids = {d["id"] for d in run["devices"]}
-        if set(run["device_on"]) != ids or set(run["device_output"]) != ids:
-            raise ValueError(f"{name}: device lists differ")
+                if v is None:
+                    if group == "state" and k in OPTIONAL_STATES:
+                        continue
+                    raise ValueError(f"{name}.{group}.{k}: missing")
+                series(f"{name}.{group}.{k}", v)
+        keys(f"{name}.summary", run["summary"], [*SUMMARY, "fuel_kwh", "rates"])
         for k, v in run["cumulative"].items():
             if abs(v[-1] - run["summary"][k]) > 1e-3:
                 raise ValueError(f"{name}: final {k} {v[-1]} differs from the simulator {run['summary'][k]}")
