@@ -14,7 +14,7 @@ from hydroponic_env.scenarios import ScenarioEvent
 
 from .experiment import run_physical_episode
 from .facility import load_facility
-from .power import SITES, load_power
+from .power import GRIDS, SITES, load_power
 from .safety import DEFAULT_POLICY, SafetyPolicy, add_safety_options
 
 
@@ -35,7 +35,7 @@ def group(job, policy=DEFAULT_POLICY):
     if month:
         weather = [w for w in weather if int(w.timestamp[5:7]) == month]
     days = len(weather) // 24
-    grid = "kr_annual_2023" if site == "jeju" else "vn_annual_2024"
+    grid = GRIDS[site]
     normal = EnergyConfig(auxiliary_load_w=aux)
     outage = tuple(
         ScenarioEvent(day * 96 + 72, "grid_outage", duration_steps=4)

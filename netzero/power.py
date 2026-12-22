@@ -10,6 +10,18 @@ import requests
 from hydroponic_env.config import WeatherPoint
 
 SITES = {"jeju": (33.50, 126.53, 9), "danang": (16.05, 108.20, 7)}
+# the weather is 2023; the latest published factor for Vietnam is 2024
+GRIDS = {"jeju": "kr_annual_2023", "danang": "vn_annual_2024"}
+
+
+def consecutive_days(rows, month, days):
+    """`days` whole days from the first hour of `month`, running on into the next months."""
+    first = next(i for i, row in enumerate(rows) if int(row.timestamp[5:7]) == month)
+    out = rows[first:first + 24 * days]
+    if days < 1 or len(out) < 24 * days:
+        raise ValueError(f"the weather holds {len(out) // 24} days from month {month}, not {days}")
+    return out
+
 FIELDS = ("T2M", "RH2M", "ALLSKY_SFC_SW_DWN", "WS2M")
 
 

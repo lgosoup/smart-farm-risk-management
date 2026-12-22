@@ -32,8 +32,8 @@
       "physical": {
         "preset": "led",
         "effects_per_hour_at_full_output": {"led_ppfd_umol_m2_s": 100.0},
-        "effect_quality": "estimated",
-        "effect_source": "2.5 umol/J: over half of the listed horticultural LED fixtures reach it, https://www.canr.msu.edu/floriculture/uploads/files/LED%20efficacy.pdf"
+        "effect_quality": "assumed",
+        "effect_source": "assumed fixture efficacy 2.5 umol/J; no source document confirmed"
       }
     }
   ]

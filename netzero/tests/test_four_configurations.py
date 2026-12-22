@@ -2,18 +2,21 @@
 import copy
 import json
 from dataclasses import asdict, replace
+from datetime import datetime, timedelta
 
 import pytest
 
 from hydroponic_env.config import WeatherPoint, config_from_netzero_facility, netzero_facility_for_interval
 from hydroponic_env.environment import HEAT_BALANCE_KEYS, HydroponicEnvironment
-from hydroponic_env.rootzone import dehumidifier_removal_kg
+from hydroponic_env.rootzone import advance_rootzone_crop, dehumidifier_removal_kg
+from netzero import four_configurations
 from netzero.criteria import Criteria
 from netzero.experiment import run_physical_episode
 from netzero.facility import FACILITIES_DIR, load_facility
 from netzero.four_configurations import FACILITIES, RUNS
 from netzero.fuzzy import get_crop_model
 from netzero.lighting import LightPlan, simple_light
+from netzero.power import GRIDS, SITES, consecutive_days
 from netzero.screen_data import build
 
 DAYS = 1
@@ -120,6 +123,61 @@ def test_vapor_balance_closes_while_the_dehumidifier_runs():
         removed.append((total, env.state.air_humidity_ratio_kg_kg))
     assert removed[0][0] == 0.0 and 0.0 < removed[1][0] <= 0.49 * 2
     assert removed[1][1] < removed[0][1]
+
+
+@pytest.mark.parametrize("humidity, outdoor_rh, exchange", [
+    (0.0055, 1.0, 400.0), (0.0055, 1.0, 0.0), (0.020, 1.0, 400.0), (0.0, 1.0, 400.0), (0.020, 95.0, 0.0)])
+def test_heat_and_moisture_use_the_same_removed_water_at_the_extremes(humidity, outdoor_rh, exchange):
+    """Very dry air, very strong ventilation: the water taken from the air is the water that gave heat."""
+    base = config_from_netzero_facility(load_facility(FACILITIES["extended"]))
+    config = replace(base, equipment=tuple(
+        replace(e, effects_per_hour_at_full_output={"air_exchange_per_hour": exchange}) if e.equipment_id == "vent_fan"
+        else replace(e, effects_per_hour_at_full_output={"dehumidifier_l_per_hour": 50.0})
+        if e.equipment_id == "dehumidifier" else e for e in base.equipment))
+    eq = {e.equipment_id: e for e in config.equipment}
+    out = {k: float(k in ("dehumidifier", "vent_fan")) for k in eq}
+    weather = WeatherPoint(timestamp="2023-01-01T00:00:00", outdoor_temperature_c=-5.0,
+                           relative_humidity_pct=outdoor_rh, solar_w_m2=0.0)
+    env = HydroponicEnvironment(config)
+    env.reset(seed=0)
+    env.state.air_humidity_ratio_kg_kg = humidity
+    kg = dehumidifier_removal_kg(env.state, config, out, eq, 300.0)
+    info = advance_rootzone_crop(env.state, config, weather, out, eq, 300.0, 0.0, kg)
+    assert info["vapor_removed_by_dehumidifier_kg"] == kg
+    assert 0.0 <= kg <= humidity * config.effective_air_dry_mass_kg
+    assert env.state.air_humidity_ratio_kg_kg >= 0.0
+    assert info["vapor_added_kg"] - info["vapor_vented_kg"] - info["vapor_removed_by_cooling_kg"] - kg \
+        - info["condensate_kg"] == pytest.approx(info["vapor_storage_change_kg"], abs=1e-12)
+
+
+def hours(n):
+    start = datetime(2023, 1, 1)
+    return [WeatherPoint(timestamp=(start + timedelta(hours=h)).isoformat()) for h in range(n)]
+
+
+def test_the_weather_runs_on_over_the_end_of_a_month():
+    year = hours(8760)
+    out = consecutive_days(year, 4, 35)
+    assert len(out) == 35 * 24 and out[0].timestamp == "2023-04-01T00:00:00" and out[-1].timestamp == "2023-05-05T23:00:00"
+    assert consecutive_days(year, 12, 31)[-1].timestamp == "2023-12-31T23:00:00"
+    for month, days in ((12, 32), (4, 0)):
+        with pytest.raises(ValueError, match="days from month"):
+            consecutive_days(year, month, days)
+
+
+@pytest.mark.parametrize("site, grid", [("jeju", "kr_annual_2023"), ("danang", "vn_annual_2024")])
+def test_all_four_runs_use_the_grid_of_their_site(monkeypatch, site, grid):
+    used = []
+    monkeypatch.setattr(four_configurations, "load_power", lambda _: hours(8760))
+    monkeypatch.setattr(four_configurations, "run_physical_episode", lambda *a, **k: used.append(k["grid"]))
+    for run in RUNS:
+        four_configurations._one((*run, site, 1, 1, "basil"))
+    assert used == [grid] * 4 and set(GRIDS) == set(SITES)
+
+
+def test_a_different_grid_is_refused(runs, criteria):
+    with pytest.raises(ValueError, match="condition"):
+        build("t", "t", changed(runs, lambda ec: ec["grid"].update(grid_id="other")), criteria)
 
 
 def test_simple_light_rule():

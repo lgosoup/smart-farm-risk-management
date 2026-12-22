@@ -20,7 +20,7 @@ from hydroponic_env.rootzone import relative_humidity_pct
 from .air_model import PRESSURE_KPA, AirModel, OutdoorAir
 from .experiment import run_physical_episode
 from .facility import load_facility
-from .power import load_power
+from .power import GRIDS, consecutive_days, load_power
 
 TRUTH = {"air_temperature": "air_temperature_c", "CO2": "air_co2_ppm"}
 SIGNALS = ("air_temperature", "RH", "CO2")
@@ -67,9 +67,9 @@ def main() -> None:
     ap.add_argument("--days", type=int, default=7)
     ap.add_argument("--controller", default="A")
     a = ap.parse_args()
-    hourly = [p for p in load_power(a.site) if int(p.timestamp[5:7]) == a.month][:24 * a.days]
+    hourly = consecutive_days(load_power(a.site), a.month, a.days)
     result = run_physical_episode("evaluation_greenhouse", a.controller, days=a.days, hourly_weather=hourly,
-                                  climate=a.site, grid="kr_annual_2023")
+                                  climate=a.site, grid=GRIDS[a.site])
     for r in check(result, netzero_facility_for_interval(load_facility("evaluation_greenhouse"), 15)):
         print(f"{a.site} {a.controller} {r['signal']:<16}{r['minutes']:>3} min  mean {r['mae']:6.2f}  p95 {r['p95']:6.2f}"
               f"  keep last {r['keep_last_mae']:6.2f}  n {r['n']}")

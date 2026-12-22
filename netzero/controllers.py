@@ -61,7 +61,8 @@ AIR_CRITERIA = {"air": ("air_temperature",), "humidity": ("air_temperature", "va
 # differs). There, sums closer than 0.1 count as equal: over the weights 1 + 0.5 + 0.5 that is 5 %
 # of a range width, e.g. 0.25 degC of a 5 degC range (an assumption). The states of the older
 # model (water temperature, flow, EC, turbidity) are compared strictly again after it, before energy.
-# the dehumidifier is worth comparing from this far below the humidity limit
+# the dehumidifier joins the comparison from this far below the humidity limit; it only widens the
+# choice (assumed value)
 DRYER_MARGIN_PCT = 10.0
 STAGE_TOLERANCE = {"danger_deviation": 1e-6, "deviation": 0.1, "learned_deviation": 1e-6}
 LEARNED_CRITERIA = tuple(name for name, role in PREDICTION_ROLES.items() if role == "learned")

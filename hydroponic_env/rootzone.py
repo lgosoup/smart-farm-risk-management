@@ -110,7 +110,10 @@ def advance_rootzone_crop(
     air_mass = config.effective_air_dry_mass_kg
     source_kg_per_hour = max(0.0, transpiration_l_per_hour) + moisture_kg_per_hour
     vapor_added_kg = source_kg_per_hour * dt_hours
-    w0 = state.air_humidity_ratio_kg_kg
+    w_start = state.air_humidity_ratio_kg_kg
+    # The dehumidifier takes its water from the air at the start of the substep. That amount never
+    # exceeds what the air holds, so it is used as is here and for the condensation heat.
+    w0 = w_start - dehumidified_kg / air_mass
     # m dw/dt = S - n m (w - w_out), solved exactly over the substep so the result
     # does not depend on the substep length and cannot overshoot w_out. Written with
     # expm1 so a fan that has nearly stopped (n ~ 1e-100) does not cancel catastrophically.
@@ -120,8 +123,6 @@ def advance_rootzone_crop(
     w1 = w0 + (rh_out - w0) * decay + vapor_added_kg / air_mass * phi
     w1 = max(0.0, w1)
     vapor_vented_kg = vapor_added_kg - (w1 - w0) * air_mass   # negative when outside air is wetter
-    dehumidified_kg = min(dehumidified_kg, w1 * air_mass)
-    w1 -= dehumidified_kg / air_mass
     # cooling coils: moisture falls towards the coil's saturation humidity, no faster than the rated latent capacity
     latent_capacity_w = sum(
         -item.heat_w(equipment_outputs[equipment_id], weather.outdoor_temperature_c)
@@ -139,7 +140,7 @@ def advance_rootzone_crop(
     saturation_ratio = humidity_ratio_from_rh(state.air_temperature_c, 100.0, pressure)
     condensate_kg = max(0.0, w1 - saturation_ratio) * air_mass
     state.air_humidity_ratio_kg_kg = min(w1, saturation_ratio)
-    vapor_storage_change_kg = (state.air_humidity_ratio_kg_kg - w0) * air_mass
+    vapor_storage_change_kg = (state.air_humidity_ratio_kg_kg - w_start) * air_mass
 
     ppfd_sun = (weather.solar_w_m2 * config.cover_solar_transmittance
                 * config.solar_par_fraction * config.par_to_ppfd_umol_per_j)

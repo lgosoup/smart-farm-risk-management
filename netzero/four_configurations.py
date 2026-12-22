@@ -19,7 +19,7 @@ from .criteria import Criteria
 from .experiment import EpisodeResult, run_physical_episode
 from .facility import Facility, load_facility
 from .fuzzy import get_crop_model
-from .power import load_power
+from .power import GRIDS, consecutive_days, load_power
 from .screen_data import build, synergy
 
 FACILITIES = {"basic": "evaluation_greenhouse", "extended": "evaluation_greenhouse_extended"}
@@ -28,9 +28,9 @@ RUNS = [(controller, device_set) for controller in ("A", "D") for device_set in 
 
 def _one(job) -> EpisodeResult:
     controller, device_set, site, month, days, crop = job
-    hourly = [p for p in load_power(site) if int(p.timestamp[5:7]) == month][:24 * days]
+    hourly = consecutive_days(load_power(site), month, days)
     return run_physical_episode(FACILITIES[device_set], controller, crop=crop, days=days, hourly_weather=hourly,
-                                climate=site, grid="kr_annual_2023")
+                                climate=site, grid=GRIDS[site])
 
 
 def run_four(site: str, month: int, days: int, crop: str = "basil") -> List[Tuple[EpisodeResult, Facility, str]]:
