@@ -8,7 +8,7 @@ import pytest
 
 from hydroponic_env.config import WeatherPoint, config_from_netzero_facility, netzero_facility_for_interval
 from hydroponic_env.environment import HEAT_BALANCE_KEYS, HydroponicEnvironment
-from hydroponic_env.rootzone import advance_rootzone_crop, dehumidifier_removal_kg
+from hydroponic_env.rootzone import advance_rootzone_crop, dehumidifier_removal_kg, humidity_ratio_from_rh
 from netzero import four_configurations
 from netzero.criteria import Criteria
 from netzero.experiment import run_physical_episode
@@ -171,8 +171,33 @@ def test_all_four_runs_use_the_grid_of_their_site(monkeypatch, site, grid):
     monkeypatch.setattr(four_configurations, "load_power", lambda _: hours(8760))
     monkeypatch.setattr(four_configurations, "run_physical_episode", lambda *a, **k: used.append(k["grid"]))
     for run in RUNS:
-        four_configurations._one((*run, site, 1, 1, "basil"))
+        four_configurations._one((*run, site, 1, 1, "basil", "normal"))
     assert used == [grid] * 4 and set(GRIDS) == set(SITES)
+
+
+def test_heatwave_warms_only_its_days_and_keeps_the_moisture():
+    plain = [replace(p, outdoor_temperature_c=30.0, relative_humidity_pct=80.0) for p in hours(21 * 24)]
+    hot = four_configurations.scenario_weather("heatwave", plain)
+    a, b = (24 * d for d in four_configurations.HEATWAVE_DAYS)
+    assert hot[:a] == plain[:a] and hot[b:] == plain[b:]
+    for x, y in zip(plain[a:b], hot[a:b]):
+        assert y.outdoor_temperature_c == x.outdoor_temperature_c + 4.0 and y.solar_w_m2 == x.solar_w_m2
+        assert humidity_ratio_from_rh(34.0, y.relative_humidity_pct, 101.325) == pytest.approx(
+            humidity_ratio_from_rh(30.0, 80.0, 101.325))
+    assert four_configurations.scenario_weather("degradation", plain) == plain
+
+
+def test_degradation_hits_both_heat_pump_modes_at_the_same_step():
+    events = four_configurations.scenario_events("degradation")
+    assert {(e.step, e.kind, e.target, e.value) for e in events} == {
+        (672, "degrade_device", "heat_pump_heat", 0.7), (672, "degrade_device", "heat_pump_cool", 0.7)}
+    assert four_configurations.scenario_events("normal") == four_configurations.scenario_events("heatwave") == ()
+
+
+@pytest.mark.parametrize("scenario, days", [("heatwave", 11), ("degradation", 7)])
+def test_a_run_too_short_for_its_scenario_is_refused(scenario, days):
+    with pytest.raises(ValueError, match="too short"):
+        four_configurations.run_four("jeju", 1, days, scenario=scenario)
 
 
 def test_a_different_grid_is_refused(runs, criteria):
