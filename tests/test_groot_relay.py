@@ -18,6 +18,8 @@ sys.path.pop(0)
 
 def test_turns(tmp_path, monkeypatch):
     monkeypatch.setattr(relay, "DB", tmp_path / "test.sqlite3")
+    monkeypatch.setattr(relay, "BUS", tmp_path / "bus.md")
+    monkeypatch.setattr(relay, "START_TASK", 1)
     head = "a"
     monkeypatch.setattr(
         relay,
@@ -54,6 +56,9 @@ def test_turns(tmp_path, monkeypatch):
     assert json.loads(command("wait", "claude"))["role"] == "paused-codex"
     command("resume", "5", "resume")
     assert json.loads(command("approve", "6", "ok"))["task"] == 2
+    bus = relay.BUS.read_text(encoding="utf-8")
+    assert "02단계 / 담당 `claude` / seq 7" in bus
+    assert bus.index("## 7. ") < bus.index("## 3. ") < bus.index("## 1. ") and "\nfix\n" in bus
     with sqlite3.connect(relay.DB) as db:
         db.row_factory = sqlite3.Row
         for task in range(2, 11):
@@ -74,6 +79,12 @@ def test_turns(tmp_path, monkeypatch):
             relay.change(db, "submit", seq, "work", str(task), True)
             end = relay.change(db, "approve", seq + 1, "ok", str(task), True)
         assert (end["task"], end["role"]) == (20, "done")
+        assert relay.change(db, "extend", end["seq"], "next", "plan2", True)["task"] == 21
+        for task in range(21, relay.MILESTONES[-1] + 1):
+            seq = relay.state(db)["seq"]
+            relay.change(db, "submit", seq, "work", str(task), True)
+            end = relay.change(db, "approve", seq + 1, "ok", str(task), True)
+        assert (end["task"], end["role"]) == (relay.MILESTONES[-1], "done")
         with pytest.raises(ValueError):
             relay.change(db, "extend", end["seq"], "again", "20", True)
 
@@ -98,7 +109,7 @@ def test_waiter_receives_handoff(tmp_path):
             time.sleep(0.05)
         with sqlite3.connect(dbfile) as db:
             db.row_factory = sqlite3.Row
-            relay.change(db, "start", 0, "go", "a", True)
+            assert relay.change(db, "start", 0, "go", "a", True)["task"] == 21
             for n in range(3):
                 row = relay.change(db, "submit", 2 * n + 1, "ready", str(n), True)
                 if n == 0:

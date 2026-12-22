@@ -57,5 +57,6 @@ Thumbs.db
 
 # Local session queue and machine-specific hook commands
 /.groot-local/
+/docs/대화_버스.md
 /.claude/settings.local.json
 /.codex/hooks.json
