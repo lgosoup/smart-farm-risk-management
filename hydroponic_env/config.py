@@ -158,6 +158,8 @@ class ReservoirConfig:
     # back on only above the restart volume (hysteresis). None = fraction of capacity.
     pump_cutoff_volume_l: Optional[float] = None
     pump_restart_volume_l: Optional[float] = None
+    # Float valve: plain water tops the tank up to this volume, without power or control. None = no valve.
+    float_valve_volume_l: Optional[float] = None
     # Water heat capacity never uses less than this share of capacity (empty tank guard).
     min_thermal_volume_fraction: float = 0.01
     parameters: Mapping[str, ParameterValue] = field(default_factory=dict)
@@ -180,7 +182,7 @@ class ReservoirConfig:
     def __post_init__(self) -> None:
         if self.capacity_l <= 0:
             raise ValueError("reservoir.capacity_l must be positive")
-        for name in ("pump_cutoff_volume_l", "pump_restart_volume_l"):
+        for name in ("pump_cutoff_volume_l", "pump_restart_volume_l", "float_valve_volume_l"):
             value = getattr(self, name)
             if value is not None and not (math.isfinite(value) and 0.0 <= value <= self.capacity_l):
                 raise ValueError(f"reservoir.{name} must be within [0, capacity]")
@@ -937,6 +939,8 @@ def config_from_netzero_facility(
                 ),
             },
         )
+    if facility.raw.get("float_valve_share") is not None and res.float_valve_volume_l is None:
+        res = replace(res, float_valve_volume_l=float(facility.raw["float_valve_share"]) * res.capacity_l)
     if envelope:
         u = float(envelope.get("u_cover_w_m2k", ed.U_COVER_W_M2K[str(envelope.get("cover", "double_pe"))]))
         ua = ed.envelope_ua_w_k(float(envelope["cover_area_m2"]), u, float(envelope.get("ach_per_hour", 0.5)), volume_m3)

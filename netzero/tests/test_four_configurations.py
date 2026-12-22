@@ -230,9 +230,35 @@ def test_light_plan_waits_for_the_sun_and_still_reaches_the_bound():
     plan = LightPlan(200.0)                               # 0.72 mol/m2 per hour
     run_light_day(plan, 1, 1.0)
     lit, dli = run_light_day(plan, 2, 1.0)                # 8 from the sun, 4 missing
-    assert lit == list(range(15, 21)) and dli >= 12.0     # the last six hours of the photoperiod
+    assert lit == list(range(14, 21)) and dli >= 12.0     # 4.5 mol needs the last seven hours
     lit, dli = run_light_day(plan, 3, 2.0)
     assert dli >= 12.0 and len(lit) <= 1                  # a brighter day needs no lamp
+
+
+def test_light_plan_starts_earlier_on_a_day_duller_than_yesterday():
+    plan = LightPlan(200.0)
+    run_light_day(plan, 1, 1.5)
+    run_light_day(plan, 2, 1.5)
+    lit, dli = run_light_day(plan, 3, 0.75)               # half of yesterday's sun
+    assert dli >= 12.0 and lit[0] < 12
+
+
+def test_float_valve_keeps_the_tank_filled_and_the_water_balance_closed():
+    config = config_from_netzero_facility(load_facility(FACILITIES["basic"]))
+    assert config.reservoir.float_valve_volume_l == 95.0
+    thirsty = replace(config, reservoir=replace(config.reservoir, crop_water_uptake_l_per_hour=2.0))
+    volumes = []
+    for reservoir in (thirsty.reservoir, replace(thirsty.reservoir, float_valve_volume_l=None)):
+        env = HydroponicEnvironment(replace(thirsty, reservoir=reservoir))
+        env.reset(seed=0)
+        water_in = water_out = 0.0
+        for _ in range(48):
+            r = env.step({"main_pump": 15.0, "oxygen_pump": 15.0})
+            water_in += r.info["resources"]["water_in_l"]
+            water_out += r.info["resources"]["water_out_l"]
+        volumes.append(env.state.reservoir_volume_l)
+        assert env.state.reservoir_volume_l == pytest.approx(100.0 + water_in - water_out, abs=1e-6)
+    assert volumes[0] == pytest.approx(95.0, abs=0.5) and volumes[1] < 80.0
 
 
 def test_controllers_never_dry_and_air_the_house_together(runs):

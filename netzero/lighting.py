@@ -2,10 +2,11 @@
 only until the crop's lower daily light bound is reached; they differ in what they know.
 
 simple    lights as soon as the sun is weak, like a timer with a light sensor
-adaptive  waits: it expects the sunlight that yesterday brought from this time of day on, and
-          lights only when the missing light needs all the hours that are left
+adaptive  waits: it expects the sunlight that yesterday brought from this time of day on, less if
+          today has been duller than yesterday so far, and lights only when the missing light
+          needs all the hours that are left
 
-The photoperiod and the weak-sun threshold are assumptions. No later weather is read.
+The photoperiod, the 0.5 mol/m2 the adaptive plan aims above the bound, and the weak-sun threshold are assumptions. No later weather is read.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from datetime import datetime
 from typing import Dict, Optional, Tuple
 
 PHOTOPERIOD_H = (5.0, 21.0)
+MARGIN_MOL = 0.5         # for sensor error and the end of the photoperiod
 WEAK_SUN = 0.25          # of the 800 W/m2 reference, i.e. 200 W/m2 outdoors
 
 
@@ -53,7 +55,10 @@ class LightPlan:
         else:
             total = max(self._sun_yesterday.values())
             expected = max(0.0, total - self._sun_yesterday.get(hour, total))
-            missing = dli_min - dli - expected
+            before = self._sun_yesterday.get(hour, 0.0)
+            if before > 0.0:
+                expected *= min(1.0, self._sun_today[hour] / before)
+            missing = dli_min + MARGIN_MOL - dli - expected
             left = PHOTOPERIOD_H[1] - hour
             on = PHOTOPERIOD_H[0] <= hour < PHOTOPERIOD_H[1] and missing > 0 and missing / self.mol_per_hour >= left - step_h
             info = {"reason": "missing light needs the hours left" if on else "waiting for sunlight",

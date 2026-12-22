@@ -410,6 +410,9 @@ class HydroponicEnvironment:
                 * dt_seconds / interval_seconds
                 for equipment_id, item in equipment.items()
             )
+            valve_l = self.config.reservoir.float_valve_volume_l
+            if valve_l is not None:
+                water_in_l += max(0.0, valve_l - old_volume - water_in_l)
             hours = dt_seconds / 3600.0
             max_source_l = (
                 water_available_l_per_hour

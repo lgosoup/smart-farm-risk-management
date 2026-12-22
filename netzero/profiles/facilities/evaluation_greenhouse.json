@@ -6,6 +6,8 @@
   "flow_reference_l_min": 10,
   "flow_note": "Assumed nominal duty point, 10 L/min delivered at operating head. Replace both rates with calibration data.",
   "step_minutes": 60,
+  "float_valve_share": 0.95,
+  "float_valve_note": "Assumed: a float valve keeps the tank at 95 % with plain water at tank temperature. Without it the crop empties 100 L in 12 to 18 days.",
   "prior_thermal_coupling": 0.1,
   "envelope": {
     "cover": "double_pe",
