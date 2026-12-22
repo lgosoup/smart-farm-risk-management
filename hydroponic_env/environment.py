@@ -508,7 +508,7 @@ class HydroponicEnvironment:
             resource_deltas["liquid_discharge_l"] = resource_deltas.get("liquid_discharge_l", 0.0) + liquid_out_l + overflow
             resource_deltas["overflow_l"] = overflow_l
 
-            self._advance_physics(active_weather, outputs, equipment, dt_seconds)
+            self._advance_physics(active_weather, outputs, equipment, dt_seconds, actual_transpiration)
             # sync protection with the volume this substep left behind, so the state at
             # the end of the interval is right; the substep's delivered output stays as is
             if self._update_pump_protection():
@@ -521,9 +521,10 @@ class HydroponicEnvironment:
                 state, self.config, active_weather, outputs, equipment, dt_seconds, actual_transpiration
             )
             totals["condensate_kg"] += rootzone_info["condensate_kg"]
-            for key in ("vapor_added_kg", "vapor_vented_kg"):
+            for key in ("vapor_added_kg", "vapor_vented_kg", "vapor_removed_by_cooling_kg"):
                 resource_deltas[key] = resource_deltas.get(key, 0.0) + rootzone_info[key]
             vapor_residual += (rootzone_info["vapor_added_kg"] - rootzone_info["vapor_vented_kg"]
+                               - rootzone_info["vapor_removed_by_cooling_kg"]
                                - rootzone_info["condensate_kg"] - rootzone_info["vapor_storage_change_kg"])
             resource_deltas["transpiration_l"] = resource_deltas.get("transpiration_l", 0.0) + actual_transpiration * hours
             state.time_seconds += dt_seconds
@@ -812,6 +813,7 @@ class HydroponicEnvironment:
         outputs: Mapping[str, float],
         equipment: Mapping[str, EquipmentConfig],
         dt_seconds: float,
+        transpiration_l_per_hour: float,
     ) -> None:
         state = self._require_state()
         dt_hours = dt_seconds / 3600.0
@@ -825,7 +827,13 @@ class HydroponicEnvironment:
         )
         ventilation_ua = c_air * air_exchange_per_hour / 3600.0
         air_ua = self.config.envelope_ua_w_k + ventilation_ua
-        air_source_w = self.config.air_solar_gain_m2 * weather.solar_w_m2
+        if self.config.solar_floor_area_m2 is not None:
+            # sun through the cover, less the part transpiration carries off as vapour
+            air_source_w = (
+                self.config.cover_solar_transmittance * weather.solar_w_m2 * self.config.solar_floor_area_m2
+                - transpiration_l_per_hour / 3600.0 * self.config.latent_heat_vaporization_j_kg)
+        else:
+            air_source_w = self.config.air_solar_gain_m2 * weather.solar_w_m2
         water_device_w = 0.0
         for equipment_id, item in equipment.items():
             output = outputs[equipment_id]

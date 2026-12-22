@@ -10,6 +10,9 @@
   "envelope": {
     "cover": "double_pe",
     "cover_area_m2": 47,
+    "floor_area_m2": 12,
+    "solar_transmittance": 0.75,
+    "solar_transmittance_source": "double-layer polyethylene 74-77 % (Virginia Cooperative Extension SPES-821, team research round 1); ASAE EP406.3 7.1.6 gives 0.79 for double covers and warns the net gain can be as low as 50 %",
     "volume_m3": 30,
     "ach_per_hour": 0.5,
     "u_cover_w_m2k": 4

@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 from typing import Mapping
 
-from .equipment_data import DO_THETA, do_saturation_mg_l
+from .equipment_data import (
+    DO_THETA, HP_COOL_COIL_HUMIDITY_KG_KG, HP_COOL_RATED_HUMIDITY_KG_KG, do_saturation_mg_l,
+)
 from .config import EnvironmentConfig, EquipmentConfig, WeatherPoint
 from .state import PhysicalState
 
@@ -82,7 +84,8 @@ def advance_rootzone_crop(
     rh_out = humidity_ratio_from_rh(weather.outdoor_temperature_c, weather.relative_humidity_pct, pressure)
     vpd = vapor_pressure_deficit_kpa(state.canopy_temperature_c, state.air_humidity_ratio_kg_kg, pressure)
 
-    ventilation = sum(
+    # leaks carry moisture like the fan does (their heat is in the envelope UA)
+    ventilation = config.infiltration_per_hour + sum(
         item.effects_per_hour_at_full_output.get("air_exchange_per_hour", 0.0) * equipment_outputs[equipment_id]
         for equipment_id, item in equipment.items()
     )
@@ -103,12 +106,27 @@ def advance_rootzone_crop(
     w1 = w0 + (rh_out - w0) * decay + vapor_added_kg / air_mass * phi
     w1 = max(0.0, w1)
     vapor_vented_kg = vapor_added_kg - (w1 - w0) * air_mass   # negative when outside air is wetter
+    # cooling coils: moisture falls towards the coil's saturation humidity, no faster than the rated latent capacity
+    latent_capacity_w = sum(
+        -item.heat_w(equipment_outputs[equipment_id], weather.outdoor_temperature_c)
+        * (1.0 / item.sensible_heat_ratio - 1.0)
+        for equipment_id, item in equipment.items()
+        if item.thermal_target == "air" and item.sensible_heat_ratio < 1.0
+    )
+    vapor_removed_kg = 0.0
+    excess = w1 - HP_COOL_COIL_HUMIDITY_KG_KG
+    if latent_capacity_w > 0 and excess > 0:
+        limit_kg = latent_capacity_w * dt_seconds / config.latent_heat_vaporization_j_kg
+        span_kg = (HP_COOL_RATED_HUMIDITY_KG_KG - HP_COOL_COIL_HUMIDITY_KG_KG) * air_mass
+        vapor_removed_kg = min(limit_kg, excess * air_mass * -math.expm1(-limit_kg / span_kg))
+        w1 -= vapor_removed_kg / air_mass
     saturation_ratio = humidity_ratio_from_rh(state.air_temperature_c, 100.0, pressure)
     condensate_kg = max(0.0, w1 - saturation_ratio) * air_mass
     state.air_humidity_ratio_kg_kg = min(w1, saturation_ratio)
     vapor_storage_change_kg = (state.air_humidity_ratio_kg_kg - w0) * air_mass
 
-    ppfd_sun = weather.solar_w_m2 * config.solar_par_fraction * config.par_to_ppfd_umol_per_j
+    ppfd_sun = (weather.solar_w_m2 * config.cover_solar_transmittance
+                * config.solar_par_fraction * config.par_to_ppfd_umol_per_j)
     ppfd_led = sum(
         item.effects_per_hour_at_full_output.get("led_ppfd_umol_m2_s", 0.0) * equipment_outputs[equipment_id]
         for equipment_id, item in equipment.items()
@@ -220,6 +238,7 @@ def advance_rootzone_crop(
         "condensate_kg": condensate_kg,
         "vapor_added_kg": vapor_added_kg,
         "vapor_vented_kg": vapor_vented_kg,
+        "vapor_removed_by_cooling_kg": vapor_removed_kg,
         "vapor_storage_change_kg": vapor_storage_change_kg,
         "do_saturation_mg_l": do_sat,
         "ec_temperature_compensated_mS_cm": ec_temp_compensated,

@@ -41,6 +41,11 @@ HP_COOL_SENSIBLE_W: Tuple[Tuple[float, float], ...] = (
     (20.0, -2710.0), (25.0, -2680.0), (30.0, -2650.0), (32.0, -2650.0), (35.0, -2640.0), (40.0, -2650.0),
 )
 HP_COOL_SHR = 0.76  # 0.70-0.82 over the table; one value keeps the model simple (E)
+# Moisture removal of the cooling coil. SHR holds at the rating point (27 degC dry bulb,
+# 19 degC wet bulb, ISO 5151 T1: 10.5 g/kg); drier air condenses less, none below the coil's saturation
+# humidity. 10 degC coil surface is assumed (7.6 g/kg).
+HP_COOL_RATED_HUMIDITY_KG_KG = 0.0105
+HP_COOL_COIL_HUMIDITY_KG_KG = 0.0076
 
 # Fuel backup hot-air heater (appendix A 0.2). Diesel default.
 FUEL_EFFICIENCY = 0.75  # range 0.70-0.87 (E from L)

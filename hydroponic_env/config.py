@@ -423,7 +423,16 @@ class EnvironmentConfig:
     thermal_capacity_air_j_k: float = 100000.0
     thermal_capacity_water_j_k: Optional[float] = None
     envelope_ua_w_k: float = 30.0
+    # Sunlight. With solar_floor_area_m2 set, the sun entering through the cover is
+    # transmittance x outdoor sun x floor area; it heats the air except for what
+    # transpiration takes up as latent heat (ASAE EP406.3 eq. 4). Without it, the legacy
+    # effective gain area air_solar_gain_m2 is used. The transmittance also applies to crop light.
     air_solar_gain_m2: float = 1.0
+    solar_floor_area_m2: Optional[float] = None
+    cover_solar_transmittance: float = 1.0
+    # Air leaking through the cover. Its sensible heat is already in envelope_ua_w_k;
+    # this rate carries only the moisture.
+    infiltration_per_hour: float = 0.0
     water_solar_gain_w: float = 0.0
     water_air_ua_w_k: float = 5.0
     flow_decay_per_hour: float = 0.05
@@ -437,8 +446,10 @@ class EnvironmentConfig:
     cultivation_area_m2: float = 1.0
     air_pressure_kpa: float = 101.325
     solar_par_fraction: float = 0.48
-    par_to_ppfd_umol_per_j: float = 2.0
-    photon_energy_j_per_umol: float = 0.218
+    # umol per J of PAR (400-700 nm) for sunlight, applied after solar_par_fraction.
+    # About 2 umol/J is the factor for total sunlight: it already contains the PAR share.
+    par_to_ppfd_umol_per_j: float = 4.57
+    photon_energy_j_per_umol: float = 1.0 / 4.57
     # canopy energy balance is per m2 of cultivation area (J/(K m2), W/(K m2))
     canopy_heat_capacity_j_k: float = 10000.0
     canopy_convective_ua_w_k: float = 20.0
@@ -491,6 +502,13 @@ class EnvironmentConfig:
             raise ValueError("canopy thermal parameters are invalid")
         if not 0.0 <= self.solar_par_fraction <= 1.0:
             raise ValueError("solar_par_fraction must be in [0, 1]")
+        if not 0.0 < self.cover_solar_transmittance <= 1.0:
+            raise ValueError("cover_solar_transmittance must be in (0, 1]")
+        if self.solar_floor_area_m2 is not None and not (
+                math.isfinite(self.solar_floor_area_m2) and self.solar_floor_area_m2 > 0):
+            raise ValueError("solar_floor_area_m2 must be positive")
+        if not (math.isfinite(self.infiltration_per_hour) and self.infiltration_per_hour >= 0):
+            raise ValueError("infiltration_per_hour must be finite and nonnegative")
         ids = [equipment.equipment_id for equipment in self.equipment]
         if len(ids) != len(set(ids)):
             raise ValueError("equipment ids must be unique")
@@ -560,10 +578,28 @@ class EnvironmentConfig:
                          "on top of the path through the air: possible double effect, kept as configured"
                          if both_paths else "none"),
             },
+            "sunlight": (
+                {"treatment": "transmittance x sun x floor area enters; all of it heats the air except the "
+                              "latent heat of transpiration (canopy heat storage neglected)",
+                 "floor_area_m2": self.solar_floor_area_m2, "cover_transmittance": self.cover_solar_transmittance,
+                 "quality": quality("cover_solar_transmittance")}
+                if self.solar_floor_area_m2 is not None else
+                {"treatment": "legacy effective gain area; transpiration does not cool the air",
+                 "air_solar_gain_m2": self.air_solar_gain_m2, "quality": "assumed"}),
+            "infiltration": {
+                "per_hour": self.infiltration_per_hour,
+                "treatment": "moisture only; its sensible heat is part of envelope_ua_w_k"},
+            "cooling_dehumidification": {
+                "treatment": "latent capacity = sensible x (1/SHR - 1), reduced linearly below the rating "
+                             "humidity to zero at the coil's saturation humidity; the condensate is drained",
+                "devices": sorted(i.equipment_id for i in self.equipment
+                                  if i.thermal_target == "air" and i.sensible_heat_ratio < 1.0)},
             "latent_heat": {
                 "transpiration": "latent heat taken from the canopy balance; the vapour enters the air humidity",
-                "not_in_air_temperature": ["canopy sensible heat to air", "condensation latent heat",
-                                           "vapour latent heat on entering or leaving"],
+                "not_in_air_temperature": (
+                    ["condensation latent heat on the cover"] if self.solar_floor_area_m2 is not None else
+                    ["canopy sensible heat to air", "condensation latent heat",
+                     "vapour latent heat on entering or leaving"]),
                 "tank_evaporation": "removes water only; its latent heat is not taken from the water",
             },
         }
@@ -915,6 +951,17 @@ def config_from_netzero_facility(
         area_m2, "m2", "estimated" if area is not None else "assumed",
         "facility cultivation_area_m2" if area is not None else "no cultivation_area_m2 in profile; 1 m2 keeps per-m2 values",
     )
+    floor_area = envelope.get("floor_area_m2") if envelope else None
+    floor_area = float(floor_area) if floor_area is not None else None
+    infiltration = float(envelope.get("ach_per_hour", 0.5)) if envelope else 0.0
+    transmittance, solar_params = 1.0, {}
+    if floor_area is not None:
+        transmittance = float(envelope["solar_transmittance"])
+        solar_params = {
+            "cover_solar_transmittance": ParameterValue(
+                transmittance, "1", "literature", str(envelope["solar_transmittance_source"])),
+            "solar_floor_area_m2": ParameterValue(floor_area, "m2", "estimated", "facility envelope block"),
+        }
     return EnvironmentConfig(
         facility_id=facility.facility_id,
         decision_interval_minutes=decision_interval_minutes,
@@ -930,12 +977,18 @@ def config_from_netzero_facility(
         air_dry_mass_kg=float(explicit_mass) if explicit_mass is not None else None,
         cultivation_area_m2=area_m2,
         envelope_ua_w_k=ua,
+        solar_floor_area_m2=floor_area,
+        cover_solar_transmittance=transmittance,
+        infiltration_per_hour=infiltration,
         water_air_ua_w_k=5.0,
         sensor_noise_sd=dict(ed.SENSOR_NOISE_SD),
         sensor_noise_relative=dict(ed.SENSOR_NOISE_RELATIVE),
         sensor_bias_sd=dict(ed.SENSOR_BIAS_SD) if sensor_bias else {},
         sensor_bias_relative_sd=dict(ed.SENSOR_BIAS_RELATIVE_SD) if sensor_bias else {},
         parameters={
+            **solar_params,
+            "infiltration_per_hour": ParameterValue(
+                infiltration, "1/h", envelope_quality, "envelope ach_per_hour, the rate already in the UA"),
             "thermal_capacity_air_j_k": ParameterValue(air_capacity, "J/K", envelope_quality, envelope_source),
             "envelope_ua_w_k": ParameterValue(ua, "W/K", envelope_quality, envelope_source),
             "air_dry_mass_kg": air_mass_param,
