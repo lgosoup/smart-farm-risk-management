@@ -66,6 +66,10 @@ AIR_CRITERIA = {"air": ("air_temperature",), "humidity": ("air_temperature", "va
 DRYER_MARGIN_PCT = 10.0
 SHADE_MARGIN_C = 1.0
 STAGE_TOLERANCE = {"danger_deviation": 1e-6, "deviation": 0.1, "learned_deviation": 1e-6}
+# Saving mode (28), used when the air is predicted: the danger stages are unchanged and come first.
+# After them a range miss is no longer avoided at any price: deviation and energy are added up.
+SAVING_KEY = ("aggravated_observed_dangers", "predicted_dangers", "danger_deviation", "aggravated_observed",
+              "water_quality_outside", "deviation_and_energy", "unaddressed_observed", "uncertain_actions")
 LEARNED_CRITERIA = tuple(name for name, role in PREDICTION_ROLES.items() if role == "learned")
 from .simulator import Climate
 
@@ -359,6 +363,9 @@ class OptimizerWeights:
     change: float = 0.5
     over_control: float = 6.0
     comfort: float = 4.0
+    # saving mode: deviation (range widths, summed over the horizon) that one kWh must remove to be worth it.
+    # None = keep the ranges first, whatever it costs
+    deviation_per_kwh: Optional[float] = 2.0
     range_margin: float = 0.75
     range_tolerance: float = 0.1
     energy_normalizer_kwh: float = 0.25
@@ -918,12 +925,29 @@ class FuzzyOptimizer(Controller):
             safety_key, safety_detail = self._safety_key(rollout, run, readings, observed, daylight,
                                                          clim.outdoor_temp(t), predicted)
             pool.append((c, run, rollout, safety_key, safety_detail, settled))
+        saving = self.w.deviation_per_kwh is not None and "air" in predicted
+        if saving:
+            order = {n: i for i, n in enumerate(SAFETY_KEY)}
+            ranks = {}
+            for row in pool:
+                key, settled = row[3], row[5]
+                kwh = (self.facility.energy_wh(row[0]) / 1000.0 if settled is None
+                       else settled.requested_electric_kwh + settled.fuel_kwh)
+                ranks[id(row)] = {
+                    **{n: key[i] for n, i in order.items()},
+                    "water_quality_outside": len(set(row[4]["outside"]) & set(LEARNED_CRITERIA) - {"water_temperature"}),
+                    "deviation_and_energy": key[order["deviation"]] + self.w.deviation_per_kwh * kwh}
+            names = SAVING_KEY
+            rank = lambda row, i: ranks[id(row)][names[i]]      # noqa: E731
+        else:
+            names = SAFETY_KEY
+            rank = lambda row, i: row[3][i]                     # noqa: E731
         # 0) the shared safety criteria come first: a safe candidate wins however
         #    much it costs; if none is safe, the least violating one is taken
         stages = []
-        for i, stage in enumerate(SAFETY_KEY):
-            best = min(row[3][i] for row in pool)
-            kept = [row for row in pool if row[3][i] <= best + STAGE_TOLERANCE.get(stage, 0) + 1e-12]
+        for i, stage in enumerate(names):
+            best = min(rank(row, i) for row in pool)
+            kept = [row for row in pool if rank(row, i) <= best + STAGE_TOLERANCE.get(stage, 0) + 1e-12]
             if len(kept) < len(pool):
                 stages.append({"stage": stage, "removed": len(pool) - len(kept), "kept": len(kept)})
             pool = kept
@@ -998,6 +1022,7 @@ class FuzzyOptimizer(Controller):
             "key": dict(zip(SAFETY_KEY, safety_key)),
             "predicted": safety_detail,
             "stages": stages,
+            "saving": saving,
             "tie_break": "objective, then sorted control values",
             "reason": "; ".join(reasons) if reasons else None,
         }
