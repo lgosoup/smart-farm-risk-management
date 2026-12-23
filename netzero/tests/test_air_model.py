@@ -163,28 +163,58 @@ def _water(ctrl, value):
     ctrl.model.predict = lambda x, u, *rest: {**predict(x, u, *rest), "water_temperature": value(u), "flow_ratio": 1.0}
 
 
-def test_a_cheap_candidate_outside_the_crop_range_never_beats_one_inside():
-    """4 % of the range past the humidity limit is within the tolerance, yet it must lose."""
+def _with_strength(strength):
     c = _adaptive()
+    c.w.deviation_per_kwh = strength
+    return c
+
+
+def test_without_saving_a_cheap_candidate_outside_the_crop_range_never_beats_one_inside():
+    """deviation_per_kwh = None: 4 % of the range past the humidity limit is within the tolerance, yet it must lose."""
+    c = _with_strength(None)
     _water(c, lambda u: 24.0)
     c.air = _FixedAir(lambda u: 74.0 if u["heat_pump_cool"] == FULL else 75.8)
     u, info = c.decide(_obs(air_temperature=20.0, CO2=420.0), _ctx())
     assert u["heat_pump_cool"] == FULL                       # the dearest way, but the only one inside
-    assert info["safety"]["key"]["crop_range_missed"] == 0
+    assert info["safety"]["key"]["crop_range_missed"] == 0 and info["safety"]["saving"] is False
     # when nobody can keep the range, so small a difference is left to energy
-    c = _adaptive()
+    c = _with_strength(None)
     _water(c, lambda u: 24.0)
     c.air = _FixedAir(lambda u: 76.0 if u["heat_pump_cool"] == FULL else 76.8)
     u, info = c.decide(_obs(air_temperature=20.0, CO2=420.0), _ctx())
     assert u["heat_pump_cool"] == 0 and info["safety"]["key"]["crop_range_missed"] == 1
 
 
-def test_water_temperature_is_still_compared_strictly_before_energy():
-    c = _adaptive()
+def test_saving_weighs_a_range_miss_against_energy():
+    """The same small miss is accepted, a large one is still worth the electricity."""
+    for humidity, cools in ((75.8, False), (95.0, True)):
+        c = _with_strength(1.0)
+        _water(c, lambda u: 24.0)
+        c.air = _FixedAir(lambda u: 74.0 if u["heat_pump_cool"] == FULL else humidity)
+        u, info = c.decide(_obs(air_temperature=20.0, CO2=420.0), _ctx())
+        assert (u["heat_pump_cool"] == FULL) is cools
+        assert info["safety"]["saving"] is True
+
+
+@pytest.mark.parametrize("strength", [None, 1.0, 1000.0])
+def test_water_first_compares_the_water_temperature_strictly_before_energy(strength):
+    c = _with_strength(strength)
+    c.w.water_first = True
     _water(c, lambda u: 27.50 if u["heat_pump_cool"] == FULL else 27.55)
     c.air = _FixedAir(lambda u: 60.0)
     u, _ = c.decide(_obs(water_temperature=27.6, air_temperature=20.0, CO2=420.0), _ctx())
     assert u["heat_pump_cool"] == FULL
+
+
+@pytest.mark.parametrize("strength", [None, 1.0, 1000.0])
+def test_a_danger_is_avoided_at_any_price(strength):
+    """Only full cooling keeps the humidity below its danger line; no strength may save that electricity."""
+    danger = get_crop_model("basil").profile["danger_limits"]["humidity_ge"]
+    c = _with_strength(strength)
+    _water(c, lambda u: 24.0)
+    c.air = _FixedAir(lambda u: danger - 0.1 if u["heat_pump_cool"] == FULL else danger + 0.1)
+    u, info = c.decide(_obs(air_temperature=20.0, RH=80.0, CO2=420.0), _ctx())
+    assert u["heat_pump_cool"] == FULL and info["safety"]["key"]["predicted_dangers"] == 0
 
 
 def test_a_band_of_one_point_does_not_inflate_the_deviation():

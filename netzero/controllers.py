@@ -28,7 +28,7 @@ from .criteria import (
 )
 from .energy_estimate import CandidateEnergy, EnergyEstimator
 from .air_model import AirModel, OutdoorAir
-from .lighting import LightPlan, simple_light, simple_shade
+from .lighting import REOPEN_SUN, STRONG_SUN, LightPlan, simple_light, simple_shade
 from .model import LearnedDynamics
 from .temperature_schedule import AirBand
 
@@ -68,8 +68,9 @@ SHADE_MARGIN_C = 1.0
 STAGE_TOLERANCE = {"danger_deviation": 1e-6, "deviation": 0.1, "learned_deviation": 1e-6}
 # Saving mode (28), used when the air is predicted: the danger stages are unchanged and come first.
 # After them a range miss is no longer avoided at any price: deviation and energy are added up.
+# With water_first the water temperature is kept before that, whatever it costs.
 SAVING_KEY = ("aggravated_observed_dangers", "predicted_dangers", "danger_deviation", "aggravated_observed",
-              "water_quality_outside", "deviation_and_energy", "unaddressed_observed", "uncertain_actions")
+              "water_quality_outside", "water_temperature_deviation", "deviation_and_energy", "unaddressed_observed", "uncertain_actions")
 LEARNED_CRITERIA = tuple(name for name, role in PREDICTION_ROLES.items() if role == "learned")
 from .simulator import Climate
 
@@ -201,6 +202,12 @@ class ThresholdController(Controller):
 
     label = "A"
     name = "Fixed thresholds"
+    # settings of the simple rules, tuned in netzero.carbon_tuning like the strength of the adaptive one
+    slack_c = 0.0                              # heating and cooling start this far outside the shared band
+    serve_water = True                         # the heat pump also runs for the water temperature
+    water_effort = False                       # cool for warm water down to the band's lower edge, at rising output
+    humid_early_pct = 0.0                      # the humidistat starts this far below the limit
+    shade_sun = (STRONG_SUN, REOPEN_SUN)       # the curtain closes above / reopens below (of 800 W/m2)
 
     def __init__(self, facility: Facility, crop: CropModel, pump_timer_fraction: float = 0.67) -> None:
         self.facility = facility
@@ -239,18 +246,20 @@ class ThresholdController(Controller):
             return off
         before = self._climate_before
         has_dryer = any(d.type == "dehumidifier" and d.id not in self.unavailable for d in self.facility.devices)
-        lo = band.lo if band.lo is not None else -math.inf
-        hi = band.hi if band.hi is not None else math.inf
-        w_lo, w_hi = self.criteria.bounds["water_temperature"]
+        lo = band.lo - self.slack_c if band.lo is not None else -math.inf
+        hi = band.hi + self.slack_c if band.hi is not None else math.inf
+        w_lo, w_hi = self.criteria.bounds["water_temperature"] if self.serve_water else (None, None)
         rh_hi = self.criteria.bounds.get("humidity", (None, None))[1]
         fresh = outdoor < air - 1.0
         heat = self._contact("heat", air < lo, air > lo + 2.0 * STEP_DOWN_C)
         backup = self._contact("backup", air < lo - 2.0 and before["heat"] >= 1.0, air > lo)
         vent = self._contact("vent", air > hi and fresh, air < hi - 1.0 or not fresh)
         cool = self._contact("cool", air > hi + 1.0 and before["fan"] >= 1.0 if fresh else air > hi, air < hi - 2.0 * STEP_DOWN_C)
-        humid = rh is not None and rh_hi is not None and self._contact("humid", rh > rh_hi, rh < rh_hi - 5.0)
+        humid = rh is not None and rh_hi is not None and self._contact(
+            "humid", rh > rh_hi - self.humid_early_pct, rh < rh_hi - self.humid_early_pct - 5.0)
         heat = heat or (w_lo is not None and water < w_lo and air < hi and not cool)
-        cool = not heat and (cool or (w_hi is not None and water > w_hi and air > lo + 1.0))
+        warm_water = w_hi is not None and water > w_hi and air > lo + (0.0 if self.water_effort else 1.0)
+        cool = not heat and (cool or warm_water)
         # changeover wait, given up when the air is far outside the band
         if heat and now_h - self._cooled_h < CHANGEOVER_WAIT_H and air > lo - FAR_OUTSIDE_C:
             heat = backup = False
@@ -267,7 +276,7 @@ class ThresholdController(Controller):
             return min(1.0, max(STEP_SHARE, before[kind] + step * STEP_SHARE))
 
         out = {"heat": share("heat", heat, lo - air), "backup": float(heat and backup),
-               "cool": share("cool", cool, air - hi),
+               "cool": share("cool", cool, max(air - hi, water - w_hi) if warm_water and self.water_effort else air - hi),
                "fan": 0.0}
         # two-speed fan: low for humidity and as the first step against heat, then high
         if not heat and (vent or (humid and outdoor < air)):
@@ -303,7 +312,7 @@ class ThresholdController(Controller):
             if d.type == "shade_curtain":
                 self._running["shade"] = simple_shade(
                     _valid(obs).get("DLI"), (self.criteria.bounds.get("dli") or (None, None))[0],
-                    ctx.climate.sun(_at(ctx, 0)), self._running.get("shade", False))
+                    ctx.climate.sun(_at(ctx, 0)), self._running.get("shade", False), self.shade_sun)
                 u[d.id] = top if self._running["shade"] else 0.0
                 continue
             if d.type == "grow_light":
@@ -364,8 +373,11 @@ class OptimizerWeights:
     over_control: float = 6.0
     comfort: float = 4.0
     # saving mode: deviation (range widths, summed over the horizon) that one kWh must remove to be worth it.
-    # None = keep the ranges first, whatever it costs
+    # water_first: the water temperature is kept before that and not traded. None = keep the ranges first, whatever it costs
+    # 2.0 without water_first: least CO2 that protects the crop like the standard controller, chosen on
+    # Jeju January and Da Nang August only, three seeds (netzero.carbon_tuning)
     deviation_per_kwh: Optional[float] = 2.0
+    water_first: bool = False
     range_margin: float = 0.75
     range_tolerance: float = 0.1
     energy_normalizer_kwh: float = 0.25
@@ -624,7 +636,7 @@ class FuzzyOptimizer(Controller):
         8 observed violations of unpredicted states it does not push back,
         9 direct actions on states whose reading or direction is unknown."""
         dangers, outside, dev, danger_dev = set(), set(), 0.0, 0.0
-        learned_dev, crop_missed = 0.0, False
+        learned_dev, water_dev, crop_missed = 0.0, 0.0, False
         for k, x in enumerate(states):
             r = dict(readings)
             for name in predicted:
@@ -636,6 +648,7 @@ class FuzzyOptimizer(Controller):
             weight = 1.0 if k == 0 else 0.5
             dev += weight * sum(res.normalized.values())
             learned_dev += weight * sum(v for n, v in res.normalized.items() if n in LEARNED_CRITERIA)
+            water_dev += weight * res.normalized.get("water_temperature", 0.0)
             crop_missed |= bool(self.crop_criteria.evaluate(r, daylight=daylight, names=predicted).outside)
             # size past the danger line itself, not past the optimal range
             danger_dev += (1.0 if k == 0 else 0.5) * sum(
@@ -666,7 +679,7 @@ class FuzzyOptimizer(Controller):
         )
         return key, {"dangers": sorted(dangers), "outside": sorted(outside), "unaddressed": unaddressed,
                      "unaddressed_dangers": unaddressed_dangers, "aggravated": aggravated,
-                     "uncertain_actions": actions["uncertain"]}
+                     "uncertain_actions": actions["uncertain"], "water_deviation": round(water_dev, 4)}
 
     def _can_address(self, name: str, readings, daylight: bool, outdoor: Optional[float]) -> bool:
         """Some available device could push this observed state back (all at full output)."""
@@ -936,8 +949,9 @@ class FuzzyOptimizer(Controller):
                 ranks[id(row)] = {
                     **{n: key[i] for n, i in order.items()},
                     "water_quality_outside": len(set(row[4]["outside"]) & set(LEARNED_CRITERIA) - {"water_temperature"}),
+                    "water_temperature_deviation": row[4]["water_deviation"],
                     "deviation_and_energy": key[order["deviation"]] + self.w.deviation_per_kwh * kwh}
-            names = SAVING_KEY
+            names = tuple(n for n in SAVING_KEY if self.w.water_first or n != "water_temperature_deviation")
             rank = lambda row, i: ranks[id(row)][names[i]]      # noqa: E731
         else:
             names = SAFETY_KEY

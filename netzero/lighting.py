@@ -33,9 +33,10 @@ def simple_light(dli: Optional[float], dli_min: Optional[float], sun: float, tim
     return PHOTOPERIOD_H[0] <= hour < PHOTOPERIOD_H[1] and sun < WEAK_SUN and dli < dli_min
 
 
-def simple_shade(dli: Optional[float], dli_min: Optional[float], sun: float, closed: bool) -> bool:
+def simple_shade(dli: Optional[float], dli_min: Optional[float], sun: float, closed: bool,
+                 levels: Tuple[float, float] = (STRONG_SUN, REOPEN_SUN)) -> bool:
     enough = dli is not None and dli_min is not None and dli >= dli_min
-    return sun > 0 and (sun >= (REOPEN_SUN if closed else STRONG_SUN) or enough)
+    return sun > 0 and (sun >= levels[1 if closed else 0] or enough)
 
 
 class LightPlan:

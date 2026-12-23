@@ -1,19 +1,24 @@
 # Net-Zero Smart Farm: Adaptive, Carbon-Aware Control for Hydroponics
 
-Smart farms protect crops from an unstable climate, but they pay for it with electricity: chillers, pumps, fans and nutrient dosing run around the clock, and most of that power still comes from fossil fuels. This project keeps hydroponic crops in their safe range **while using as little energy and carbon as possible**. It learns how each farm actually behaves, picks the cheapest safe device plan every hour, and moves cooling to hours when the grid is cleaner.
+Smart farms protect crops from an unstable climate, but they pay for it with electricity: chillers, pumps, fans and nutrient dosing run around the clock, and most of that power still comes from fossil fuels. This project keeps hydroponic crops in their safe range **while using as little energy and carbon as possible**. It learns how each farm actually behaves, predicts what each device plan would do, and picks a low-energy plan among those with the lowest predicted risk.
 
 > This repository started as a smart-farm **risk management** system (fuzzy-logic risk scoring, alerts, plain-language LLM explanations). The net-zero control in `netzero/` was built on top of it, which is why the repository name and the title differ.
 
 **In one sentence:** *safety first, then the least energy and carbon, learned per farm instead of hand-tuned.*
 
-**Results at a glance** (simulation, basil, 7 days, compared with a conventional threshold controller):
+**Results at a glance** (simulation, basil, physical greenhouse model, compared with standard rule-based control in the same greenhouse):
 
-- About **20% less electricity** in a small rack and about **40% less** in a greenhouse with an old and a new chiller, with CO₂ falling by about the same share.
-- The crop's safe-range time stays the same (100%) in the standard facilities.
-- Moving load to cleaner hours adds **about 2 percentage points** on top, under an *assumed* hourly grid profile. With a published annual-average grid factor (one value for every hour) this extra gain is zero; it needs real hourly data or on-site solar.
-- The same code runs a small Arduino rack, a two-chiller greenhouse and a leaky greenhouse: only a device list file changes.
+| Mode | What it does | CO₂ | Hours of crop danger |
+|---|---|---|---|
+| Saving | protects the crop about as well as standard control, with less energy | **−25 %** (2,343 → 1,752 kg) | 716 → 290 h |
+| Protecting | uses about as much carbon as standard control, protects the crop more | −4 % (2,343 → 2,260 kg) | **−86 %** (716 → 98 h) |
 
-These are simulation results with assumed facility parameters, not field measurements.
+- Totals of 18 test periods of 21 days: 9 months in Jeju and 9 in Da Nang (NASA POWER weather, 2023), mean of 2 random seeds. None of these months was used to choose the settings.
+- With the same solar panels (4 kWp) and battery (6 kWh) on both, the saving mode leaves 45 % less carbon (463 → 254 kg).
+- The saving mode emitted less in all 18 periods. Its danger hours were higher than standard control in 6 of them.
+- This needs a greenhouse with a dehumidifier and LED lamps. With basic devices only, the adaptive controller emitted 18 % **more**.
+
+These are simulation results with assumed facility parameters, not field measurements. Net zero is not reached: operating carbon remains, and the carbon of making panels and batteries is not counted. Details: [`docs/절약형_제어.md`](docs/절약형_제어.md) (Korean).
 
 ## The problem
 
@@ -82,9 +87,9 @@ There are two control paths. Both use the same fuzzy risk engine to decide wheth
 | Alert-time device plan | `fuzzyLogic/control/` | only when the risk level is **Warning or higher** | driven by `orchestrator.py`, the hourly loop for the real Arduino rack |
 | Continuous energy/carbon-aware control | `netzero/` | **every hour**, alert or not | evaluated **in simulation only**; not yet connected to `orchestrator.py` |
 
-All energy and carbon results in this README come from the continuous path. Claiming field performance would additionally need command delivery, acknowledgement, actuation, sensor feedback and power metering to be verified on real hardware.
+All energy and carbon results in this README come from the continuous path. It decides every 15 minutes in the physical model and every hour in the older virtual farm. Claiming field performance would additionally need command delivery, acknowledgement, actuation, sensor feedback and power metering to be verified on real hardware.
 
-### One control step (every hour)
+### One control step
 
 ```mermaid
 sequenceDiagram
@@ -143,6 +148,39 @@ sequenceDiagram
 - **Crop profiles** (`smartfarm/`, `research/`): safe ranges for each crop are extracted from Korean agricultural documents (Nongsaro) and papers, so a new crop does not need hand-written thresholds.
 
 ## Results
+
+### Standard against adaptive control (physical model, latest)
+
+The adaptive controller decides every 15 minutes. It predicts each device plan 45 minutes ahead, keeps the plans with the lowest predicted risk, and among those picks the smallest `deviation from the target + strength × energy`. Strength is the only difference between the two modes: 8 for saving, 1 for protecting. Both were chosen on Jeju January and Da Nang August, then fixed.
+
+**Hours of crop danger** (basil): air below 12 °C or above 35 °C by day, humidity 85 % or more, leaves wet for 4 hours or more, water above 30 °C, dissolved oxygen or pH out of limits, or a day with too little light.
+
+| 18 test periods | Standard | Saving | Protecting |
+|---|---|---|---|
+| CO₂ (kg) | 2,343 | 1,752 | 2,260 |
+| Jeju / Da Nang | 1,036 / 1,307 | 741 / 1,010 | 931 / 1,329 |
+| Energy used (kWh) | 4,588 | 3,409 | 4,359 |
+| Hours of crop danger | 716 | 290 | 98 |
+
+Sudden changes, saving mode, neither controller told in advance (these months had been looked at before with another setting, so this is a check, not a test):
+
+| | CO₂ (kg) | Hours of crop danger |
+|---|---|---|
+| Da Nang June, +4 °C on days 8 to 12 | 193 → 181 (−6 %) | 115 → 86 (−25 %) |
+| Jeju December, heat pump at 70 % from day 8 | 190 → 134 (−29 %) | 65 → 24 (−63 %) |
+
+Standard control is a set of common rules that we put together, not a measured farm. Tuned separately for each region, it can come close to the adaptive controller or beat it in some cases. No run of either controller met the strict safety policy (every variable in range 100 % of the time), so these are comparisons, not proof of safe operation.
+
+```bash
+python -m netzero.two_comparisons test 0,1 netzero/results/two_comparisons_test.json      # the 18 periods
+python -m netzero.self_supply run netzero/results/self_supply_loads.json 0,1              # same solar and battery for both
+python -m netzero.changing_conditions netzero/results/changing_conditions.json            # heat wave, weaker heat pump
+python -m netzero.replay_export jeju 2                                                    # playback file for the 3D view in unity/
+```
+
+### Earlier prototype (hourly virtual farm)
+
+These older numbers come from a simpler simulator. Do not compare them with the results above.
 
 Virtual farm, basil, southern-summer weather, 7 days, assumed hourly Korean grid profile (`kr_stylized`). Savings are relative to the threshold controller.
 
@@ -227,8 +265,13 @@ How to read it:
 │   ├── simulator.py         # virtual farm and weather
 │   ├── grid.py              # hourly carbon intensity and price
 │   ├── experiment.py        # comparison experiments
+│   ├── two_comparisons.py   # standard against adaptive: saving and protecting mode, 18 test periods
+│   ├── self_supply.py       # the same solar panels and battery under each mode
+│   ├── changing_conditions.py # heat wave and weaker heat pump
+│   ├── replay_export.py     # playback files for the 3D view
 │   └── profiles/            # facilities, climate, grid
 ├── hydroponic_env/          # physical environment simulator and controller I/O contract
+├── unity/                   # 3D playback program (Unity 6, Windows), see unity/README.md
 ├── llm/                     # LLM explanations
 ├── smartfarm/               # crop profiles, leaf image analysis
 ├── research/                # paper search
