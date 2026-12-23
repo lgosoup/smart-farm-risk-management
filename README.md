@@ -175,7 +175,6 @@ Standard control is a set of common rules that we put together, not a measured f
 python -m netzero.two_comparisons test 0,1 netzero/results/two_comparisons_test.json      # the 18 periods
 python -m netzero.self_supply run netzero/results/self_supply_loads.json 0,1              # same solar and battery for both
 python -m netzero.changing_conditions netzero/results/changing_conditions.json            # heat wave, weaker heat pump
-python -m netzero.replay_export jeju 2                                                    # playback file for the 3D view in unity/
 ```
 
 ### Earlier prototype (hourly virtual farm)
@@ -268,10 +267,8 @@ How to read it:
 │   ├── two_comparisons.py   # standard against adaptive: saving and protecting mode, 18 test periods
 │   ├── self_supply.py       # the same solar panels and battery under each mode
 │   ├── changing_conditions.py # heat wave and weaker heat pump
-│   ├── replay_export.py     # playback files for the 3D view
 │   └── profiles/            # facilities, climate, grid
 ├── hydroponic_env/          # physical environment simulator and controller I/O contract
-├── unity/                   # 3D playback program (Unity 6, Windows), see unity/README.md
 ├── llm/                     # LLM explanations
 ├── smartfarm/               # crop profiles, leaf image analysis
 ├── research/                # paper search
